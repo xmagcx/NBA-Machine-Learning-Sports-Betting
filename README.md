@@ -28,13 +28,15 @@ pip3 install -r requirements.txt
 
 ## Quick start
 ```bash
-python3 main.py -xgb -odds=fanduel
+python3 main.py -xgb -odds=fanduel --schedule path/to/verified-schedule.csv
 ```
 
 Odds will be fetched automatically when `-odds` is provided. Supported books:
 `fanduel`, `draftkings`, `betmgm`, `pointsbet`, `caesars`, `wynn`, `bet_rivers_ny`
 
 If `-odds` is omitted, the script will prompt for manual odds and totals.
+
+The included schedule has scores but cannot verify when games became final. See [live rest input requirements](docs/nba-rest.md) before predicting. The bundled legacy XGBoost models also lack an ordered feature schema; [train and verify replacements](docs/xgboost-feature-contract.md) from a freshly rebuilt dataset rather than assuming the old feature order.
 
 Optional flags:
 - `-nn` run neural network model
@@ -49,6 +51,8 @@ Optional flags:
 cd Flask
 flask --debug run
 ```
+
+Set [`RAPIDAPI_KEY`](docs/flask-credentials.md) for team and player details. The homepage does not require that key.
 
 ## Data pipeline and training
 ```bash
@@ -67,6 +71,10 @@ python -m NN_Model_UO
 python -m Logistic_Regression_ML --dataset dataset_2012-26_new --trials 50 --splits 5 --calibration sigmoid
 python -m Logistic_Regression_UO --dataset dataset_2012-26_new --trials 50 --splits 5 --calibration sigmoid
 ```
+
+### Check forecasting improvements
+
+Use the [read-only moneyline benchmark](docs/pregame-signal-benchmark.md) on a freshly rebuilt prior-day dataset. Compare the same held-out games using log loss and Brier as well as accuracy; results from legacy same-day snapshots are not a baseline. See the [NBA forecasting research notes](docs/forecasting-research.md) for candidate signals and their required data.
 
 ### Neural network notes
 - The current NN training scripts are the original versions with hard-coded dataset and model paths.
