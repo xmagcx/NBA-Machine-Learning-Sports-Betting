@@ -1,5 +1,6 @@
 import argparse
-from datetime import datetime, timedelta
+import sys
+from datetime import datetime, timezone
 
 import pandas as pd
 import tensorflow as tf
@@ -7,6 +8,7 @@ from colorama import Fore, Style
 
 from src.DataProviders.SbrOddsProvider import SbrOddsProvider
 from src.Predict import NN_Runner, XGBoost_Runner
+from src.Utils.Game_Rest import ScheduleRest
 from src.Utils.Team_Identity import TeamSnapshot
 from src.Utils.tools import (
     create_todays_games_from_odds,
@@ -28,6 +30,7 @@ def create_todays_games_data(games, df, odds, schedule_df, today):
 
 def _build_prediction_batch(games, df, odds, schedule_df, today):
     snapshot = TeamSnapshot(df)
+    rest = ScheduleRest(schedule_df, today)
     accepted_games = []
     match_data = []
     todays_games_uo = []
@@ -51,32 +54,10 @@ def _build_prediction_batch(games, df, odds, schedule_df, today):
             home_team_odds.append(input(home_team + ' odds: '))
             away_team_odds.append(input(away_team + ' odds: '))
 
-        # calculate days rest for both teams
-        home_games = schedule_df[
-            (schedule_df['Home Team'] == home_team) | (schedule_df['Away Team'] == home_team)
-        ]
-        away_games = schedule_df[
-            (schedule_df['Home Team'] == away_team) | (schedule_df['Away Team'] == away_team)
-        ]
-        previous_home_games = home_games.loc[
-            home_games['Date'] <= today
-        ].sort_values('Date', ascending=False).head(1)['Date']
-        previous_away_games = away_games.loc[
-            away_games['Date'] <= today
-        ].sort_values('Date', ascending=False).head(1)['Date']
-        if len(previous_home_games) > 0:
-            last_home_date = previous_home_games.iloc[0]
-            home_days_off = timedelta(days=1) + today - last_home_date
-        else:
-            home_days_off = timedelta(days=7)
-        if len(previous_away_games) > 0:
-            last_away_date = previous_away_games.iloc[0]
-            away_days_off = timedelta(days=1) + today - last_away_date
-        else:
-            away_days_off = timedelta(days=7)
+        home_rest, away_rest = rest.for_matchup(home_team, away_team)
         stats = pd.concat([home_team_series, away_team_series])
-        stats['Days-Rest-Home'] = home_days_off.days
-        stats['Days-Rest-Away'] = away_days_off.days
+        stats['Days-Rest-Home'] = home_rest
+        stats['Days-Rest-Away'] = away_rest
         match_data.append(stats)
         accepted_games.append(game)
 
@@ -90,8 +71,17 @@ def _build_prediction_batch(games, df, odds, schedule_df, today):
     return accepted_games, data, todays_games_uo, frame_ml, home_team_odds, away_team_odds
 
 
-def load_schedule():
-    return pd.read_csv(SCHEDULE_PATH, parse_dates=['Date'], date_format='%d/%m/%Y %H:%M')
+def load_schedule(path=None):
+    # Open a local file explicitly; pandas also accepts URLs as paths.
+    with open(SCHEDULE_PATH if path is None else path, 'rb') as source:
+        schedule = pd.read_csv(source)
+    if 'Date' in schedule:
+        dates = schedule['Date'].astype('string').str.strip()
+        bundled = pd.to_datetime(dates, format='%d/%m/%Y %H:%M', utc=True, errors='coerce')
+        zoned = dates.str.match(r'^\d{4}-\d{2}-\d{2}[T ].+(?:Z|[+-]\d{2}:?\d{2})$', na=False)
+        iso = pd.to_datetime(dates.where(zoned), format='ISO8601', utc=True, errors='coerce')
+        schedule['Date'] = bundled.fillna(iso)
+    return schedule
 
 
 def resolve_games(odds, sportsbook):
@@ -147,14 +137,35 @@ def main(args):
 
     stats_json = get_json_data(DATA_URL)
     df = to_data_frame(stats_json)
-    schedule_df = load_schedule()
-    today = datetime.today()
+    schedule_path = getattr(args, 'schedule', None)
+    try:
+        schedule_df = load_schedule() if schedule_path is None else load_schedule(schedule_path)
+    except (OSError, UnicodeError, pd.errors.EmptyDataError, pd.errors.ParserError):
+        path = SCHEDULE_PATH if schedule_path is None else schedule_path
+        print(
+            f"Cannot predict: cannot read verified schedule data from {path}. "
+            "Supply a readable CSV with --schedule PATH.",
+            file=sys.stderr,
+        )
+        return 1
+    today = datetime.now(timezone.utc)
     accepted_games, data, todays_games_uo, frame_ml, home_team_odds, away_team_odds = _build_prediction_batch(
         games, df, odds, schedule_df, today
     )
     if not accepted_games:
         print("No games with usable team stats.")
         return
+
+    if args.A or args.xgb or args.nn:
+        missing_rest = frame_ml[['Days-Rest-Home', 'Days-Rest-Away']].isna().any(axis=1)
+        unavailable = [f'{home} vs {away}' for (home, away), missing in zip(accepted_games, missing_rest) if missing]
+        if unavailable:
+            print(
+                f"Cannot predict: verified rest unavailable for {', '.join(unavailable)}. "
+                "Supply verified schedule data with --schedule PATH.",
+                file=sys.stderr,
+            )
+            return 1
 
     if args.A:
         args.xgb = True
@@ -174,11 +185,15 @@ def main(args):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description='Model to Run')
+    parser = argparse.ArgumentParser(
+        description='Model to Run',
+        epilog='Predictions require verified completed-game history for every accepted matchup.',
+    )
     parser.add_argument('-xgb', action='store_true', help='Run with XGBoost Model')
     parser.add_argument('-nn', action='store_true', help='Run with Neural Network Model')
     parser.add_argument('-A', action='store_true', help='Run all Models')
     parser.add_argument('-odds', help='Sportsbook to fetch from. (fanduel, draftkings, betmgm, pointsbet, caesars, wynn, bet_rivers_ny')
     parser.add_argument('-kc', action='store_true', help='Calculates percentage of bankroll to bet based on model edge')
+    parser.add_argument('--schedule', metavar='PATH', help='Local CSV with verified completed-game history')
     args = parser.parse_args()
-    main(args)
+    sys.exit(main(args))
