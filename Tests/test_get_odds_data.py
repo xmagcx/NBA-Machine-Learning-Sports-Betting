@@ -1,5 +1,6 @@
 import importlib.util
 import sqlite3
+from contextlib import closing
 import tempfile
 import types
 import sys
@@ -94,7 +95,7 @@ class TestGetOddsData(unittest.TestCase):
         self.assertEqual(end_date, date(2026, 6, 1))
 
     def test_get_existing_dates(self):
-        with sqlite3.connect(":memory:") as con:
+        with closing(sqlite3.connect(":memory:")) as con, con:
             con.execute('CREATE TABLE "2025-26" (Date TEXT)')
             con.execute('INSERT INTO "2025-26" (Date) VALUES (?)', ("2025-10-01",))
             con.execute('INSERT INTO "2025-26" (Date) VALUES (?)', ("2025-10-02 00:00:00",))
@@ -102,7 +103,7 @@ class TestGetOddsData(unittest.TestCase):
         self.assertEqual(dates, {date(2025, 10, 1), date(2025, 10, 2)})
 
     def test_get_teams_last_played(self):
-        with sqlite3.connect(":memory:") as con:
+        with closing(sqlite3.connect(":memory:")) as con, con:
             con.execute('CREATE TABLE "2025-26" (Date TEXT, Home TEXT, Away TEXT)')
             con.execute(
                 'INSERT INTO "2025-26" (Date, Home, Away) VALUES (?, ?, ?)',
@@ -157,7 +158,7 @@ class TestGetOddsData(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "odds.sqlite"
-            with sqlite3.connect(db_path) as con:
+            with closing(sqlite3.connect(db_path)) as con, con:
                 pd.DataFrame([build_row("2025-10-01")]).to_sql(
                     "2025-26", con, if_exists="replace", index=False
                 )

@@ -1,5 +1,6 @@
 import importlib.util
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from datetime import datetime
@@ -25,7 +26,7 @@ class TestCreateGames(unittest.TestCase):
         self.assertIs(create_games.get_team_index_map("bad-key"), create_games.team_index_current)
 
     def test_select_odds_table(self):
-        with sqlite3.connect(":memory:") as con:
+        with closing(sqlite3.connect(":memory:")) as con, con:
             con.execute('CREATE TABLE "odds_2024-25_new" (Date TEXT)')
             con.execute('CREATE TABLE "2023-24" (Date TEXT)')
             self.assertEqual(create_games.select_odds_table(con, "2024-25"), "odds_2024-25_new")
@@ -47,7 +48,7 @@ class TestCreateGames(unittest.TestCase):
         self.assertIn("TEAM_NAME.1", features.index)
 
     def test_fetch_team_table_missing(self):
-        with sqlite3.connect(":memory:") as con:
+        with closing(sqlite3.connect(":memory:")) as con, con:
             result = create_games.fetch_team_table(con, "2025-01-02")
         self.assertIsNone(result)
 
@@ -85,9 +86,9 @@ class TestCreateGames(unittest.TestCase):
             teams_path = Path(tmpdir) / "teams.sqlite"
             out_path = Path(tmpdir) / "out.sqlite"
 
-            with sqlite3.connect(odds_path) as con:
+            with closing(sqlite3.connect(odds_path)) as con, con:
                 pd.DataFrame(odds_rows).to_sql("2023-24", con, if_exists="replace", index=False)
-            with sqlite3.connect(teams_path) as con:
+            with closing(sqlite3.connect(teams_path)) as con, con:
                 team_df.to_sql("2025-01-02", con, if_exists="replace", index=False)
 
             original_config_path = create_games.CONFIG_PATH
@@ -105,10 +106,11 @@ class TestCreateGames(unittest.TestCase):
                 create_games.OUTPUT_TABLE = "dataset_test"
                 create_games.TEAM_INDEX_BY_SEASON = {"2023-24": {"Team A": 0, "Team B": 1}}
 
-                create_games.toml.dump(config, create_games.CONFIG_PATH.open("w"))
+                with create_games.CONFIG_PATH.open("w", encoding="utf-8") as config_file:
+                    create_games.toml.dump(config, config_file)
                 create_games.main()
 
-                with sqlite3.connect(out_path) as con:
+                with closing(sqlite3.connect(out_path)) as con, con:
                     df = pd.read_sql_query('SELECT * FROM "dataset_test"', con)
             finally:
                 create_games.CONFIG_PATH = original_config_path

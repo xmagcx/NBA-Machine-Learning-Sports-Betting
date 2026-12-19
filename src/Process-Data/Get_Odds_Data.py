@@ -2,6 +2,7 @@ import argparse
 import os
 import random
 import sqlite3
+from contextlib import closing
 import sys
 import time
 from datetime import datetime, timedelta
@@ -214,7 +215,7 @@ def main(sportsbook="fanduel", backfill=False, season=None, today=None, db_path=
     if today is None:
         today = datetime.today().date()
 
-    with sqlite3.connect(db_path) as con:
+    with closing(sqlite3.connect(db_path)) as con, con:
         if backfill:
             season_items = config["get-odds-data"].items()
             if season:

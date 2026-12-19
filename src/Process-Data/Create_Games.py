@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -120,7 +121,10 @@ def main():
     days_rest_away = []
     days_rest_home = []
 
-    with sqlite3.connect(ODDS_DB_PATH) as odds_con, sqlite3.connect(TEAMS_DB_PATH) as teams_con:
+    with (
+        closing(sqlite3.connect(ODDS_DB_PATH)) as odds_con, odds_con,
+        closing(sqlite3.connect(TEAMS_DB_PATH)) as teams_con, teams_con,
+    ):
         for season_key in config["create-games"].keys():
             print(season_key)
             odds_table = select_odds_table(odds_con, season_key)
@@ -178,7 +182,7 @@ def main():
             continue
         frame[field] = frame[field].astype(float)
 
-    with sqlite3.connect(OUTPUT_DB_PATH) as con:
+    with closing(sqlite3.connect(OUTPUT_DB_PATH)) as con, con:
         frame.to_sql(OUTPUT_TABLE, con, if_exists="replace", index=False)
 
 

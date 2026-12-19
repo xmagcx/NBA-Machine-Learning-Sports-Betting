@@ -2,6 +2,7 @@ import argparse
 import os
 import random
 import sqlite3
+from contextlib import closing
 import sys
 import time
 from datetime import datetime, timedelta
@@ -105,7 +106,7 @@ def main(config=None, db_path=DB_PATH, today=None, backfill=False, season=None):
     if today is None:
         today = datetime.today().date()
 
-    with sqlite3.connect(db_path) as con:
+    with closing(sqlite3.connect(db_path)) as con, con:
         existing_dates = set(get_table_dates(con))
         if backfill:
             season_items = config["get-data"].items()

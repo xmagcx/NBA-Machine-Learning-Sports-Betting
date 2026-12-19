@@ -1,5 +1,6 @@
 import importlib.util
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from datetime import date
@@ -40,7 +41,7 @@ class TestGetData(unittest.TestCase):
         self.assertEqual(end_date, date(2026, 6, 1))
 
     def test_get_table_dates_ignores_non_dates(self):
-        with sqlite3.connect(":memory:") as con:
+        with closing(sqlite3.connect(":memory:")) as con, con:
             con.execute('CREATE TABLE "2025-01-01" (id INTEGER)')
             con.execute('CREATE TABLE "not_a_date" (id INTEGER)')
             table_dates = get_data.get_table_dates(con)
@@ -71,7 +72,7 @@ class TestGetData(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "test.sqlite"
-            with sqlite3.connect(db_path) as con:
+            with closing(sqlite3.connect(db_path)) as con, con:
                 con.execute('CREATE TABLE "2025-10-01" (id INTEGER)')
 
             called_dates = []
