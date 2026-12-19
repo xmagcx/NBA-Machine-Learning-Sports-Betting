@@ -2,6 +2,7 @@ import argparse
 import sqlite3
 import sys
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
@@ -11,8 +12,9 @@ BASE_DIR = Path(__file__).resolve().parents[2]
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(1, str(BASE_DIR))
 
+from src.Utils.NN_Feature_Contract import ARTIFACT_TAG, fit_preprocessor, save_model_with_preprocessor, transform
 from src.Utils.Temporal_Evaluation import sort_by_game_date
-from src.Utils.Training_Preprocessing import TrainingMedianImputer, nn_slices
+from src.Utils.Training_Preprocessing import nn_slices
 
 DATASET_DB = BASE_DIR / "Data" / "dataset.sqlite"
 MODEL_DIR = BASE_DIR / "Models"
@@ -45,10 +47,6 @@ def prepare_data(df):
     y = data[TARGET_COLUMN].astype(int).to_numpy()
     X = data.drop(columns=DROP_COLUMNS, errors="ignore")
     return X, y, days
-
-
-def normalize(imputer, X):
-    return tf.keras.utils.normalize(imputer.transform(X).to_numpy(), axis=1)
 
 
 def sample_params(rng):
@@ -86,7 +84,7 @@ def format_param(value, precision=3):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train NN moneyline model (random search).")
+    parser = argparse.ArgumentParser(description="Train NN moneyline model (random search); saves a model and a fit-only preprocessing sidecar.")
     parser.add_argument("--dataset", default=DEFAULT_DATASET, help="Dataset table name.")
     parser.add_argument("--trials", type=int, default=50, help="Number of parameter trials.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
@@ -102,12 +100,12 @@ def main():
     try:
         X, y, days = prepare_data(df)
         fit, val, test = nn_slices(days, args.val_size, args.test_size)
+        imputer = fit_preprocessor(X.iloc[fit])
     except ValueError as exc:
         parser.error(str(exc))
 
-    imputer = TrainingMedianImputer().fit(X.iloc[fit])
-    X_train, y_train = normalize(imputer, X.iloc[fit]), y[fit]
-    X_val, y_val = normalize(imputer, X.iloc[val]), y[val]
+    X_train, y_train = transform(imputer, X.iloc[fit]), y[fit]
+    X_val, y_val = transform(imputer, X.iloc[val]), y[val]
 
     np.random.seed(args.seed)
     tf.random.set_seed(args.seed)
@@ -115,7 +113,7 @@ def main():
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(args.seed)
     best = {"val_loss": float("inf"), "params": None}
-    temp_path = MODEL_DIR / "best_ml_temp.keras"
+    temp_path = MODEL_DIR / f"best_ml_{uuid4().hex}_temp.keras"
 
     for trial in range(1, args.trials + 1):
         tf.keras.backend.clear_session()
@@ -173,13 +171,17 @@ def main():
         f"_bn{int(params['batch_norm'])}"
         f"_l2{format_param(params['l2'])}"
         f"_lr{format_param(params['lr'])}"
-        f"_bs{params['batch_size']}.keras"
+        f"_bs{params['batch_size']}{ARTIFACT_TAG}.keras"
     )
     model_path = MODEL_DIR / model_name
-    best_model.save(model_path)
-    temp_path.unlink(missing_ok=True)
+    try:
+        save_model_with_preprocessor(best_model, model_path, "ML", imputer, best["val_loss"])
+    except FileExistsError:
+        parser.error(f"Refusing to overwrite an existing model or sidecar: {model_path}")
+    finally:
+        temp_path.unlink(missing_ok=True)
 
-    X_test, y_test = normalize(imputer, X.iloc[test]), y[test]
+    X_test, y_test = transform(imputer, X.iloc[test]), y[test]
     loss, accuracy = best_model.evaluate(X_test, y_test, verbose=0)
     print(f"Best val loss: {best['val_loss']:.4f}")
     print(f"Test accuracy: {accuracy:.4f}")

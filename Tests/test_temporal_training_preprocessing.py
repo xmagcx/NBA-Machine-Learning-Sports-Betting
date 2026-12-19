@@ -1,9 +1,11 @@
 import importlib.util
 import io
+import json
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -46,40 +48,55 @@ class TestTemporalTrainingPreprocessing(unittest.TestCase):
                                                                  "val_accuracy": [0.95, 0.65, 0.90]})
                 best.evaluate.return_value = (0.8, 0.15)
                 trainer.tf.keras.models.load_model.return_value = best
-                trainer.tf.keras.utils.normalize.side_effect = lambda X, axis: X
-                model_dir = MagicMock(spec=Path)
-                paths = {}
-                model_dir.__truediv__.side_effect = lambda name: paths.setdefault(name, MagicMock(name=name))
                 args = ["trainer", "--dataset", "synthetic", "--trials", "1", "--val-size", ".2", "--test-size", ".2"]
-                with patch.object(sys, "argv", args), patch.object(trainer, "MODEL_DIR", model_dir), patch.object(
-                    trainer, "load_dataset", return_value=games(kind)
-                ) as load, patch.object(trainer, "build_model", return_value=model), redirect_stdout(
-                    io.StringIO()
-                ) as out, redirect_stderr(io.StringIO()) as err:
+                for fake in (model, best):
+                    fake.save.side_effect = lambda path: path.write_bytes(b"synthetic model")
+                with TemporaryDirectory() as directory, patch.object(sys, "argv", args), patch.object(
+                    trainer, "MODEL_DIR", Path(directory)
+                ), patch.object(trainer, "load_dataset", return_value=games(kind)) as load, patch.object(
+                    trainer, "build_model", return_value=model
+                ), redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
                     trainer.main()
-                load.assert_called_once_with("synthetic")
+                    model_path, = Path(directory).glob("Trained-Model-*.keras")
+                    sidecar = model_path.with_suffix(".keras.preprocess.json")
+                    self.assertTrue(sidecar.is_file(), "trained NN artifact is missing its preprocessing sidecar")
+                    saved_model, saved_sidecar = model_path.read_bytes(), sidecar.read_bytes()
+                    contract = json.loads(saved_sidecar)
+                    with redirect_stdout(io.StringIO()) as rerun_out, redirect_stderr(io.StringIO()) as rerun_err:
+                        with self.assertRaises(SystemExit) as rejected:
+                            trainer.main()
+                    self.assertEqual(rejected.exception.code, 2)
+                    self.assertEqual(rerun_out.getvalue(), "Trial 1/1: val loss 0.3000\n")
+                    self.assertEqual(rerun_err.getvalue().splitlines()[-1],
+                                     f"trainer: error: Refusing to overwrite an existing model or sidecar: {model_path}")
+                    self.assertEqual((model_path.read_bytes(), sidecar.read_bytes()), (saved_model, saved_sidecar))
+                    self.assertCountEqual(Path(directory).iterdir(), [model_path, sidecar])
+                self.assertEqual([call.args for call in load.call_args_list], [("synthetic",), ("synthetic",)])
                 fit, y_fit = model.fit.call_args.args
                 val, y_val = model.fit.call_args.kwargs["validation_data"]
                 test, y_test = best.evaluate.call_args.args
                 classes = 2 if kind == "ML" else 3
                 for X, y, days in ((fit, y_fit, range(12)), (val, y_val, range(12, 16)), (test, y_test, range(16, 21))):
-                    np.testing.assert_array_equal(X[:, 0], np.repeat(list(days), classes))
+                    expected = np.array([[day, day * 10 + 5 if label else 60, 0 if day < 18 else 1000]
+                                         + ([215.5] if kind == "UO" else [])
+                                         for day in days for label in reversed(range(classes))], dtype=float)
+                    expected /= np.linalg.norm(expected, axis=1, keepdims=True)
+                    np.testing.assert_allclose(X, expected)
                     np.testing.assert_array_equal(y, np.tile(np.arange(classes)[::-1], len(days)))
-                    np.testing.assert_array_equal(X[y == 0, 1], 60)
-                    np.testing.assert_array_equal(X[X[:, 0] < 18, 2], 0)
-                    if kind == "UO":
-                        np.testing.assert_array_equal(X[:, -1], 215.5)
-                    self.assertEqual(X.shape[1], 3 + (kind == "UO"))
                 prefix = "ML" if kind == "ML" else "OU"
-                name, = [name for name in paths if name.startswith("Trained-Model-")]
-                self.assertTrue(name.startswith(f"Trained-Model-{prefix}-65.0_"), name)
-                self.assertTrue(name.endswith(".keras"), name)
-                best.save.assert_called_once_with(paths[name])
+                self.assertTrue(model_path.name.startswith(f"Trained-Model-{prefix}-65.0_"), model_path.name)
+                self.assertEqual(contract["kind"], prefix)
+                self.assertEqual(contract["columns"], ["day", "missing", "future_only"] + (["OU"] if kind == "UO" else []))
+                self.assertEqual(contract["medians"], [5.5, 60, 0] + ([215.5] if kind == "UO" else []))
+                self.assertEqual(contract["normalizer"], "row-l2-zero-unchanged")
+                self.assertEqual(contract["imputer"], "finite-fit-median-zero-if-empty")
+                self.assertEqual(contract["selection"], {"metric": "validation_loss", "value": 0.3})
+                best.save.assert_called_once_with(model_path)
                 calls = [call[0] for call in best.method_calls]
                 self.assertLess(calls.index("save"), calls.index("evaluate"))
                 self.assertEqual(err.getvalue(), "")
                 self.assertEqual(out.getvalue(), f"Trial 1/1: val loss 0.3000\nBest val loss: 0.3000\n"
-                                 f"Test accuracy: 0.1500\nTest loss: 0.8000\nSaved model: {paths[name]}\n")
+                                 f"Test accuracy: 0.1500\nTest loss: 0.8000\nSaved model: {model_path}\n")
 
     def test_logistic_fits_preprocessing_per_fold_and_holds_calibration_out(self):
         for kind in ("ML", "UO"):
@@ -174,7 +191,22 @@ class TestTemporalTrainingPreprocessing(unittest.TestCase):
                         self.assertEqual(mutation.mock_calls, [])
 
     @unittest.skipUnless(importlib.util.find_spec("tensorflow"), "TensorFlow not installed; NN flow uses mocks")
-    def test_tensorflow_import_available(self):
+    def test_synthetic_keras_artifact_round_trip(self):
         import tensorflow
+        from src.Utils.NN_Feature_Contract import fit_preprocessor, load_preprocessor, save_model_with_preprocessor, transform_live
 
-        self.assertTrue(callable(tensorflow.keras.utils.normalize))
+        values = np.array([[0., 0., 0.], [3., -4., 12.], [0., 2., 0.]])
+        frame = pd.DataFrame(values, columns=["home", "away", "rest"])
+        model = tensorflow.keras.Sequential([
+            tensorflow.keras.Input(shape=(3,)), tensorflow.keras.layers.Dense(2, activation="softmax"),
+        ])
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "Trained-Model-ML-65.0_contract-v1.keras"
+            save_model_with_preprocessor(model, path, "ML", fit_preprocessor(frame), .3)
+            restored = tensorflow.keras.models.load_model(path, compile=False)
+            self.assertEqual(restored.input_shape, (None, 3))
+            self.assertEqual(restored.output_shape, (None, 2))
+            np.testing.assert_array_equal(
+                transform_live(load_preprocessor(path, "ML"), frame[["rest", "home", "away"]]),
+                tensorflow.keras.utils.normalize(values, axis=1),
+            )
