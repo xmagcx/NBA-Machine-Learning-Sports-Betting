@@ -1,5 +1,6 @@
 import argparse
 import sqlite3
+import sys
 from pathlib import Path
 
 import joblib
@@ -8,9 +9,13 @@ import pandas as pd
 import xgboost as xgb
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.metrics import accuracy_score, log_loss
-from sklearn.model_selection import TimeSeriesSplit
 
 BASE_DIR = Path(__file__).resolve().parents[2]
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(1, str(BASE_DIR))
+
+from src.Utils.Temporal_Evaluation import evaluation_slices, sort_by_game_date, walk_forward_slices
+
 DATASET_DB = BASE_DIR / "Data" / "dataset.sqlite"
 MODEL_DIR = BASE_DIR / "Models" / "XGBoost_Models"
 
@@ -37,30 +42,10 @@ def load_dataset(dataset_name):
 
 
 def prepare_data(df):
-    data = df.copy()
-    if DATE_COLUMN in data.columns:
-        data[DATE_COLUMN] = pd.to_datetime(data[DATE_COLUMN], errors="coerce")
-        data = data.sort_values(DATE_COLUMN)
+    data, days = sort_by_game_date(df, DATE_COLUMN)
     y = data[TARGET_COLUMN].astype(int).to_numpy()
     X = data.drop(columns=DROP_COLUMNS, errors="ignore").astype(float).to_numpy()
-    return X, y
-
-
-def split_train_test(X, y, test_size=0.1):
-    n = len(X)
-    if n == 0:
-        raise ValueError("Empty dataset.")
-    test_start = int(n * (1 - test_size))
-    return X[:test_start], y[:test_start], X[test_start:], y[test_start:]
-
-
-def split_train_calib(X, y, calib_size=0.1):
-    n = len(X)
-    if n == 0:
-        raise ValueError("Empty dataset.")
-    calib_start = int(n * (1 - calib_size))
-    return X[:calib_start], y[:calib_start], X[calib_start:], y[calib_start:]
-
+    return X, y, days
 
 
 def compute_sample_weights(y, num_classes):
@@ -101,15 +86,16 @@ def sample_params(rng, seed):
 def train_model(X_train, y_train, X_val, y_val, params, num_boost_round):
     dtrain = xgb.DMatrix(X_train, label=y_train, weight=compute_sample_weights(y_train, num_classes=NUM_CLASSES))
     dval = xgb.DMatrix(X_val, label=y_val)
-    model = xgb.train(
+    return xgb.train(
         params,
         dtrain,
         num_boost_round=num_boost_round,
         evals=[(dtrain, "train"), (dval, "val")],
-        early_stopping_rounds=60,
+        callbacks=[xgb.callback.EarlyStopping(
+            rounds=60, data_name="val", metric_name="mlogloss", save_best=True,
+        )],
         verbose_eval=False,
     )
-    return model
 
 
 def format_param(value, precision=3):
@@ -129,10 +115,9 @@ class BoosterWrapper:
         return self.booster.predict(xgb.DMatrix(X))
 
 
-def walk_forward_cv_loss(X, y, params, num_boost_round, n_splits):
-    tscv = TimeSeriesSplit(n_splits=n_splits)
+def walk_forward_cv_loss(X, y, folds, params, num_boost_round):
     losses = []
-    for train_idx, val_idx in tscv.split(X):
+    for train_idx, val_idx in folds:
         model = train_model(X[train_idx], y[train_idx], X[val_idx], y[val_idx], params, num_boost_round)
         val_probs = model.predict(xgb.DMatrix(X[val_idx]))
         loss = log_loss(y[val_idx], val_probs, labels=list(range(NUM_CLASSES)))
@@ -145,24 +130,29 @@ def main():
     parser.add_argument("--dataset", default=DEFAULT_DATASET, help="Dataset table name.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     parser.add_argument("--trials", type=int, default=100, help="Number of parameter trials.")
-    parser.add_argument("--splits", type=int, default=5, help="Walk-forward CV splits.")
+    parser.add_argument("--splits", type=int, default=5, help="Walk-forward CV splits over whole game dates (minimum: 2).")
     parser.add_argument(
         "--calibration",
         default="sigmoid",
         choices=["sigmoid", "isotonic", "none"],
-        help="Calibration method for probabilities.",
+        help="Probability calibration on separate later dates; 'none' skips that partition.",
     )
     args = parser.parse_args()
-
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
 
     df = load_dataset(args.dataset)
     if df.empty:
         print(f"No rows found for dataset {args.dataset}.")
         return
 
-    X, y = prepare_data(df)
-    X_train_val, y_train_val, X_test, y_test = split_train_test(X, y)
+    try:
+        X, y, days = prepare_data(df)
+        fit, validation, calibration, test = evaluation_slices(
+            days, args.splits, calibrate=args.calibration != "none",
+        )
+    except ValueError as error:
+        parser.error(str(error))
+
+    folds = tuple(walk_forward_slices(days[fit], args.splits))
 
     rng = np.random.default_rng(args.seed)
     best = {
@@ -173,7 +163,7 @@ def main():
 
     for trial in range(1, args.trials + 1):
         params, num_boost_round = sample_params(rng, seed=args.seed + trial)
-        val_loss = walk_forward_cv_loss(X_train_val, y_train_val, params, num_boost_round, args.splits)
+        val_loss = walk_forward_cv_loss(X[fit], y[fit], folds, params, num_boost_round)
         if val_loss is None:
             continue
 
@@ -188,28 +178,28 @@ def main():
         print("No valid parameter set found.")
         return
 
-    X_train, y_train, X_calib, y_calib = split_train_calib(X_train_val, y_train_val)
     best_model = train_model(
-        X_train,
-        y_train,
-        X_calib,
-        y_calib,
+        X[fit],
+        y[fit],
+        X[validation],
+        y[validation],
         best["params"],
         best["num_boost_round"],
     )
 
     calibrator = None
-    if args.calibration == "none":
-        probabilities = best_model.predict(xgb.DMatrix(X_test))
+    if calibration is None:
+        probabilities = best_model.predict(xgb.DMatrix(X[test]))
     else:
         calibrator = CalibratedClassifierCV(
             BoosterWrapper(best_model, NUM_CLASSES),
             method=args.calibration,
             cv="prefit",
         )
-        calibrator.fit(X_calib, y_calib)
-        probabilities = calibrator.predict_proba(X_test)
+        calibrator.fit(X[calibration], y[calibration])
+        probabilities = calibrator.predict_proba(X[test])
 
+    y_test = y[test]
     y_pred = np.argmax(probabilities, axis=1)
     accuracy = accuracy_score(y_test, y_pred)
     test_loss = log_loss(y_test, probabilities, labels=list(range(NUM_CLASSES)))
@@ -235,6 +225,7 @@ def main():
         f"_a{format_param(params['alpha'])}"
         f"_nb{best['num_boost_round']}.json"
     )
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
     model_path = MODEL_DIR / model_name
     best_model.save_model(str(model_path))
     print(f"Saved model: {model_path}")
