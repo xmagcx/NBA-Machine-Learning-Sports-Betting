@@ -75,7 +75,9 @@ class TestXGBoostTemporalEvaluation(unittest.TestCase):
         predictions = []
         saves = []
 
-        def dmatrix(X, label=None, weight=None):
+        def dmatrix(X, label=None, weight=None, feature_names=None):
+            if feature_names is not None:
+                self.assertEqual(feature_names, ["day"] if kind == "ML" else ["day", "OU"])
             # Preserve the trainers' existing difference: OU is a totals feature only.
             self.assertEqual(X.shape[1], 1 if kind == "ML" else 2)
             if kind == "UO":

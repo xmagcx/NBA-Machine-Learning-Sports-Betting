@@ -15,6 +15,7 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(1, str(BASE_DIR))
 
 from src.Utils.Temporal_Evaluation import evaluation_slices, sort_by_game_date, walk_forward_slices
+from src.Utils.XGBoost_Calibration import BoosterWrapper, calibration_sidecar
 from src.Utils.XGBoost_Feature_Contract import (
     DEFAULT_DATASET, open_dataset_readonly, store_feature_contract, training_columns,
 )
@@ -94,18 +95,6 @@ def train_model(X_train, y_train, X_val, y_val, params, num_boost_round):
 def format_param(value, precision=3):
     formatted = f"{value:.{precision}f}" if isinstance(value, float) else str(value)
     return formatted.replace(".", "p")
-
-
-class BoosterWrapper:
-    def __init__(self, booster, num_class):
-        self.booster = booster
-        self.classes_ = np.arange(num_class)
-
-    def fit(self, X, y):
-        return self
-
-    def predict_proba(self, X):
-        return self.booster.predict(xgb.DMatrix(X))
 
 
 def walk_forward_cv_loss(X, y, folds, params, num_boost_round):
@@ -189,9 +178,10 @@ def main():
         best["num_boost_round"],
     )
 
+    best_model.feature_names = list(features.columns)
     calibrator = None
     if calibration is None:
-        probabilities = best_model.predict(xgb.DMatrix(X[test]))
+        probabilities = BoosterWrapper(best_model, NUM_CLASSES).predict_proba(X[test])
     else:
         calibrator = CalibratedClassifierCV(
             BoosterWrapper(best_model, NUM_CLASSES),
@@ -234,7 +224,7 @@ def main():
     print(f"Saved model: {model_path}")
 
     if calibrator is not None:
-        calibration_path = model_path.with_name(f"{model_path.stem}_calibration.pkl")
+        calibration_path = calibration_sidecar(model_path)
         joblib.dump(calibrator, calibration_path)
         print(f"Saved calibration: {calibration_path}")
 

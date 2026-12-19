@@ -1,12 +1,12 @@
 import sys
 from pathlib import Path
 
-import joblib
 import numpy as np
 import xgboost as xgb
 from colorama import Fore, Style, init, deinit
 from src.Utils import Expected_Value
 from src.Utils import Kelly_Criterion as kc
+from src.Utils.XGBoost_Calibration import load_calibrator
 from src.Utils.XGBoost_Feature_Contract import (
     feature_mismatch, live_feature_frames, model_columns, select_compatible_model,
 )
@@ -23,30 +23,18 @@ xgb_ml_calibrator = None
 xgb_uo_calibrator = None
 
 
-def _load_calibrator(model_path):
-    calibration_path = model_path.with_name(f"{model_path.stem}_calibration.pkl")
-    if not calibration_path.exists():
-        return None
-    try:
-        return joblib.load(calibration_path)
-    except Exception:
-        return None
-
-
 def _load_models(frame_ml, frame_uo):
     global xgb_ml, xgb_uo, xgb_ml_calibrator, xgb_uo_calibrator
     if xgb_ml is not None and xgb_uo is not None:
         return
     loaded = []
-    for kind, frame in (("ML", frame_ml), ("UO", frame_uo)):
+    for kind, frame, num_classes in (("ML", frame_ml, 2), ("UO", frame_uo, 3)):
         booster, path, _, rejected = select_compatible_model(MODEL_DIR, kind, list(frame.columns))
         for reason in rejected:
             print(f"Skipping XGBoost candidate: {reason}", file=sys.stderr)
-        loaded.append((booster, path))
+        loaded.append((booster, load_calibrator(path, booster, num_classes)))
     # Don't cache either model if the pair failed the load-time checks.
-    (xgb_ml, ml_path), (xgb_uo, uo_path) = loaded
-    xgb_ml_calibrator = _load_calibrator(ml_path)
-    xgb_uo_calibrator = _load_calibrator(uo_path)
+    (xgb_ml, xgb_ml_calibrator), (xgb_uo, xgb_uo_calibrator) = loaded
 
 
 def _predict_probs(model, frame, calibrator=None):
