@@ -2,6 +2,7 @@ import argparse
 import os
 import random
 import sqlite3
+from contextlib import closing
 import sys
 import time
 from datetime import datetime, timedelta
@@ -66,21 +67,15 @@ def fetch_data(url, date_pointer, start_year, season_key):
     return pd.DataFrame(data={})
 
 
-def backfill_season(con, url, season_key, value, existing_dates, today):
-    start_date = datetime.strptime(value["start_date"], "%Y-%m-%d").date()
-    end_date = datetime.strptime(value["end_date"], "%Y-%m-%d").date()
-    fetch_end = min(today - timedelta(days=1), end_date)
-    missing_dates = [
+def get_missing_dates(start_date, end_date, existing_dates):
+    return [
         date_pointer
-        for date_pointer in iter_dates(start_date, fetch_end)
+        for date_pointer in iter_dates(start_date, end_date)
         if date_pointer not in existing_dates
     ]
 
-    if not missing_dates:
-        print(f"No missing dates for season {season_key}.")
-        return
 
-    print(f"Backfilling {len(missing_dates)} dates for season {season_key}.")
+def fetch_missing_dates(con, url, season_key, value, existing_dates, missing_dates):
     for date_pointer in missing_dates:
         print("Getting data:", date_pointer)
         df = fetch_data(url, date_pointer, value["start_year"], season_key)
@@ -90,12 +85,24 @@ def backfill_season(con, url, season_key, value, existing_dates, today):
 
         table_name = date_pointer.strftime("%Y-%m-%d")
         df["Date"] = table_name
-        df.to_sql(table_name, con, if_exists="replace", index=False)
+        df.to_sql(table_name, con, if_exists="fail", index=False)
         existing_dates.add(date_pointer)
 
         time.sleep(random.randint(MIN_DELAY_SECONDS, MAX_DELAY_SECONDS))
 
-        # TODO: Add tests
+
+def backfill_season(con, url, season_key, value, existing_dates, today):
+    start_date = datetime.strptime(value["start_date"], "%Y-%m-%d").date()
+    end_date = datetime.strptime(value["end_date"], "%Y-%m-%d").date()
+    fetch_end = min(today - timedelta(days=1), end_date)
+    missing_dates = get_missing_dates(start_date, fetch_end, existing_dates)
+
+    if not missing_dates:
+        print(f"No missing dates for season {season_key}.")
+        return
+
+    print(f"Backfilling {len(missing_dates)} dates for season {season_key}.")
+    fetch_missing_dates(con, url, season_key, value, existing_dates, missing_dates)
 
 
 def main(config=None, db_path=DB_PATH, today=None, backfill=False, season=None):
@@ -105,7 +112,7 @@ def main(config=None, db_path=DB_PATH, today=None, backfill=False, season=None):
     if today is None:
         today = datetime.today().date()
 
-    with sqlite3.connect(db_path) as con:
+    with closing(sqlite3.connect(db_path)) as con, con:
         existing_dates = set(get_table_dates(con))
         if backfill:
             season_items = config["get-data"].items()
@@ -127,39 +134,22 @@ def main(config=None, db_path=DB_PATH, today=None, backfill=False, season=None):
             return
 
         fetch_end = min(today, end_date)
-        season_dates = [
-            date_value for date_value in existing_dates
-            if start_date <= date_value <= fetch_end
-        ]
-        latest_date = max(season_dates) if season_dates else None
-        fetch_start = start_date if latest_date is None else latest_date + timedelta(days=1)
-
-        if fetch_start > fetch_end:
-            print("No new dates to fetch. Latest date:", latest_date)
+        missing_dates = get_missing_dates(start_date, fetch_end, existing_dates)
+        if not missing_dates:
+            print("No new dates to fetch. Latest date:", fetch_end)
             return
 
-        for date_pointer in iter_dates(fetch_start, fetch_end):
-            print("Getting data:", date_pointer)
-            df = fetch_data(url, date_pointer, value["start_year"], season_key)
-            if df.empty:
-                print("No data returned for:", date_pointer)
-                continue
-
-            table_name = date_pointer.strftime("%Y-%m-%d")
-            df["Date"] = table_name
-            df.to_sql(table_name, con, if_exists="replace", index=False)
-
-            time.sleep(random.randint(MIN_DELAY_SECONDS, MAX_DELAY_SECONDS))
-
-            # TODO: Add tests
+        fetch_missing_dates(con, url, season_key, value, existing_dates, missing_dates)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Fetch NBA team stats data.")
+    parser = argparse.ArgumentParser(
+        description="Fetch missing NBA team stats snapshots for the current season through today."
+    )
     parser.add_argument(
         "--backfill",
         action="store_true",
-        help="Fetch all missing dates for seasons in config.toml.",
+        help="Fetch missing dates before today for seasons in config.toml.",
     )
     parser.add_argument(
         "--season",

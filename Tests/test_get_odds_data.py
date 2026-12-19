@@ -1,5 +1,8 @@
 import importlib.util
+import io
+from contextlib import redirect_stderr, redirect_stdout
 import sqlite3
+from contextlib import closing
 import tempfile
 import types
 import sys
@@ -35,6 +38,7 @@ class DummyScoreboard:
 
 def build_game():
     return {
+        "status": "Final",
         "home_team": "Team A",
         "away_team": "Team B",
         "total": {"fanduel": 210.5},
@@ -94,7 +98,7 @@ class TestGetOddsData(unittest.TestCase):
         self.assertEqual(end_date, date(2026, 6, 1))
 
     def test_get_existing_dates(self):
-        with sqlite3.connect(":memory:") as con:
+        with closing(sqlite3.connect(":memory:")) as con, con:
             con.execute('CREATE TABLE "2025-26" (Date TEXT)')
             con.execute('INSERT INTO "2025-26" (Date) VALUES (?)', ("2025-10-01",))
             con.execute('INSERT INTO "2025-26" (Date) VALUES (?)', ("2025-10-02 00:00:00",))
@@ -102,7 +106,7 @@ class TestGetOddsData(unittest.TestCase):
         self.assertEqual(dates, {date(2025, 10, 1), date(2025, 10, 2)})
 
     def test_get_teams_last_played(self):
-        with sqlite3.connect(":memory:") as con:
+        with closing(sqlite3.connect(":memory:")) as con, con:
             con.execute('CREATE TABLE "2025-26" (Date TEXT, Home TEXT, Away TEXT)')
             con.execute(
                 'INSERT INTO "2025-26" (Date, Home, Away) VALUES (?, ?, ?)',
@@ -148,6 +152,43 @@ class TestGetOddsData(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["Home"], "Team A")
 
+    def test_incremental_appends_only_final_games_with_quotes(self):
+        prior, first, today = (date(2025, 10, day) for day in range(1, 4))
+        season = "2025-26"
+        config = {"get-odds-data": {season: {"start_date": str(prior), "end_date": str(today)}}}
+        legacy = dict(build_row(str(prior)), Home=" team a ", OU=199.5)
+        valid = build_game()
+        no_line = dict(build_game(), home_team="Team C", away_team="Team D", total={"fanduel": None})
+        live = dict(build_game(), status="In Progress", home_team="Team E", away_team="Team F")
+        next_game = dict(build_game(), home_team="Team C", away_team="Team E")
+        boards = {
+            first: DummyScoreboard([valid, valid, no_line, live]),
+            today: DummyScoreboard([next_game]),
+        }
+        expected = [legacy, dict(build_row(str(first)), Days_Rest_Home=1, Days_Rest_Away=1),
+                    dict(build_row(str(today)), Home="Team C", Away="Team E", Days_Rest_Home=1)]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "odds.sqlite"
+            with closing(sqlite3.connect(db_path)) as con, con:
+                pd.DataFrame([legacy]).to_sql(season, con, index=False)
+            with mock.patch.object(get_odds_data, "load_config", return_value=config), \
+                 mock.patch.object(get_odds_data, "fetch_scoreboard", side_effect=boards.__getitem__) as fetch, \
+                 mock.patch.object(get_odds_data.time, "sleep") as sleep, \
+                 redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+                self.assertIsNone(get_odds_data.main(today=today, db_path=db_path))
+            self.assertEqual(fetch.call_args_list, [mock.call(first), mock.call(today)])
+            self.assertEqual(sleep.call_count, 2)
+            with closing(sqlite3.connect(db_path)) as con:
+                df = pd.read_sql_query(f'SELECT * FROM "{season}" ORDER BY rowid', con)
+            self.assertEqual(df.to_dict("records"), expected)
+            self.assertEqual(stdout.getvalue(), (
+                f"Getting odds data: {first}\n"
+                f"No fanduel odds data found for game: {no_line}\n"
+                f"Skipping game without confirmed final status on {first}: Team E vs Team F\n"
+                f"Getting odds data: {today}\n"
+            ))
+            self.assertEqual(stderr.getvalue(), "")
+
     def test_backfill_season_appends_missing_dates(self):
         config_value = {
             "start_date": "2025-10-01",
@@ -157,7 +198,7 @@ class TestGetOddsData(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "odds.sqlite"
-            with sqlite3.connect(db_path) as con:
+            with closing(sqlite3.connect(db_path)) as con, con:
                 pd.DataFrame([build_row("2025-10-01")]).to_sql(
                     "2025-26", con, if_exists="replace", index=False
                 )
@@ -174,4 +215,57 @@ class TestGetOddsData(unittest.TestCase):
                         date(2025, 10, 3),
                     )
                 df = pd.read_sql_query('SELECT * FROM "2025-26"', con)
-        self.assertEqual(len(df.index), 2)
+        expected = [build_row("2025-10-01"), build_row("2025-10-02")]
+        expected[1].update(Days_Rest_Home=1, Days_Rest_Away=1)
+        self.assertEqual(df.to_dict("records"), expected)
+
+    def test_backfill_reconciles_partial_dates_without_rewriting_rows(self):
+        first, partial, last, today = (date(2025, 10, day) for day in range(1, 5))
+        season = "2025-26"
+        config = {"get-odds-data": {season: {"start_date": str(first), "end_date": str(last)}}}
+        prior = dict(build_row(str(first)), Away="Team C")
+        existing = dict(build_row(f"{partial} 19:00:00"), OU=199.5)
+        last_existing = dict(build_row(f"{last}T16:00:00"), Home="Team G", Away="Team H")
+        missing = dict(build_game(), home_team="Team C", away_team="Team B")
+        later = dict(build_game(), home_team="Team D", away_team="Team E")
+        no_line = dict(build_game(), home_team="Team D", away_team="Team F", total={})
+        unknown = dict(build_game(), home_team="Team E", away_team="Team F")
+        del unknown["status"]
+        scheduled = dict(build_game(), status="Scheduled", home_team="Team E", away_team="Team I")
+        boards = {
+            first: None,
+            partial: DummyScoreboard([
+                dict(build_game(), home_team=" team a "), missing, missing, no_line, unknown, scheduled,
+            ]),
+            last: DummyScoreboard([
+                dict(build_game(), home_team="Team G", away_team="Team H"), later,
+            ]),
+        }
+        expected = [prior, existing, last_existing,
+                    dict(build_row(str(partial)), Home="Team C", Days_Rest_Home=1),
+                    dict(build_row(str(last)), Home="Team D", Away="Team E", Days_Rest_Home=1)]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "odds.sqlite"
+            with closing(sqlite3.connect(db_path)) as con, con:
+                pd.DataFrame([prior, existing, last_existing]).to_sql(season, con, index=False)
+            for run in range(2):
+                with self.subTest(run=run), \
+                     mock.patch.object(get_odds_data, "load_config", return_value=config), \
+                     mock.patch.object(get_odds_data, "fetch_scoreboard", side_effect=boards.__getitem__) as fetch, \
+                     mock.patch.object(get_odds_data.time, "sleep") as sleep, \
+                     redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+                    result = get_odds_data.main(backfill=True, season=season, today=today, db_path=db_path)
+                    self.assertIsNone(result)
+                    self.assertEqual(fetch.call_args_list, [mock.call(day) for day in (first, partial, last)])
+                    self.assertEqual(sleep.call_count, 3)
+                    self.assertEqual(stdout.getvalue(), (
+                        f"Backfilling odds data: {partial}\n"
+                        f"No fanduel odds data found for game: {no_line}\n"
+                        f"Skipping game without confirmed final status on {partial}: Team E vs Team F\n"
+                        f"Skipping game without confirmed final status on {partial}: Team E vs Team I\n"
+                        f"Backfilling odds data: {last}\n"
+                    ))
+                    self.assertEqual(stderr.getvalue(), "")
+                    with closing(sqlite3.connect(db_path)) as con:
+                        df = pd.read_sql_query(f'SELECT * FROM "{season}" ORDER BY rowid', con)
+                    self.assertEqual(df.to_dict("records"), expected)

@@ -1,48 +1,27 @@
+import argparse
 import sqlite3
-from datetime import datetime
+import sys
+from contextlib import closing
+from datetime import date, datetime, timedelta
+from os.path import lexists
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import toml
 
-from src.Utils.Dictionaries import (
-    team_index_07,
-    team_index_08,
-    team_index_12,
-    team_index_13,
-    team_index_14,
-    team_index_current,
-)
-
 BASE_DIR = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and not __package__:
+    # Direct script execution puts src/Process-Data, not the checkout, on sys.path.
+    sys.path.insert(0, str(BASE_DIR))
+
+from src.Utils.Team_Identity import TeamSnapshot
+
 CONFIG_PATH = BASE_DIR / "config.toml"
 ODDS_DB_PATH = BASE_DIR / "Data" / "OddsData.sqlite"
 TEAMS_DB_PATH = BASE_DIR / "Data" / "TeamData.sqlite"
 OUTPUT_DB_PATH = BASE_DIR / "Data" / "dataset.sqlite"
 OUTPUT_TABLE = "dataset_2012-26"
-
-TEAM_INDEX_BY_SEASON = {
-    "2007-08": team_index_07,
-    "2008-09": team_index_08,
-    "2009-10": team_index_08,
-    "2010-11": team_index_08,
-    "2011-12": team_index_08,
-    "2012-13": team_index_12,
-    "2013-14": team_index_13,
-    "2014-15": team_index_14,
-    "2015-16": team_index_14,
-    "2016-17": team_index_14,
-    "2017-18": team_index_14,
-    "2018-19": team_index_14,
-    "2019-20": team_index_14,
-    "2020-21": team_index_14,
-    "2021-22": team_index_14,
-    "2022-23": team_index_current,
-    "2023-24": team_index_current,
-    "2024-25": team_index_current,
-    "2025-26": team_index_current,
-}
 
 
 def table_exists(con, table_name):
@@ -64,36 +43,19 @@ def normalize_date(value):
     return str(value)
 
 
-def get_team_index_map(season_key):
-    if season_key in TEAM_INDEX_BY_SEASON:
-        return TEAM_INDEX_BY_SEASON[season_key]
-    try:
-        start_year = int(season_key.split("-")[0])
-    except (ValueError, IndexError):
-        return team_index_current
-    return team_index_current if start_year >= 2022 else team_index_14
-
-
 def fetch_team_table(teams_con, date_str):
     if not table_exists(teams_con, date_str):
         return None
     return pd.read_sql_query(f'SELECT * FROM "{date_str}"', teams_con)
 
 
-def build_game_features(team_df, home_team, away_team, index_map):
-    home_index = index_map.get(home_team)
-    away_index = index_map.get(away_team)
-    if home_index is None or away_index is None:
-        return None
-    if len(team_df.index) != 30:
+def build_game_features(team_df, home_team, away_team, season_key):
+    matchup = TeamSnapshot(team_df).matchup(home_team, away_team, season_key)
+    if matchup is None:
         return None
 
-    home_team_series = team_df.iloc[home_index]
-    away_team_series = team_df.iloc[away_index]
-    return pd.concat([
-        home_team_series,
-        away_team_series.rename(index={col: f"{col}.1" for col in team_df.columns.values}),
-    ])
+    home_team_series, away_team_series = matchup
+    return pd.concat([home_team_series, away_team_series.add_suffix(".1")])
 
 
 def select_odds_table(odds_con, season_key):
@@ -109,7 +71,12 @@ def select_odds_table(odds_con, season_key):
     return None
 
 
-def main():
+def main(output_db=None):
+    if output_db is not None:
+        output_db = Path(output_db)
+        if lexists(output_db) or output_db.resolve() == OUTPUT_DB_PATH.resolve():
+            raise FileExistsError(output_db)
+
     config = toml.load(CONFIG_PATH)
 
     scores = []
@@ -120,7 +87,10 @@ def main():
     days_rest_away = []
     days_rest_home = []
 
-    with sqlite3.connect(ODDS_DB_PATH) as odds_con, sqlite3.connect(TEAMS_DB_PATH) as teams_con:
+    with (
+        closing(sqlite3.connect(ODDS_DB_PATH)) as odds_con, odds_con,
+        closing(sqlite3.connect(TEAMS_DB_PATH)) as teams_con, teams_con,
+    ):
         for season_key in config["create-games"].keys():
             print(season_key)
             odds_table = select_odds_table(odds_con, season_key)
@@ -133,17 +103,31 @@ def main():
                 print(f"No odds data for {season_key}.")
                 continue
 
-            index_map = get_team_index_map(season_key)
+            first_game = len(games)
+            invalid_date = missing_snapshot = unusable_snapshot = 0
 
             for row in odds_df.itertuples(index=False):
-                date_str = normalize_date(row.Date)
-                team_df = fetch_team_table(teams_con, date_str)
-                if team_df is None:
+                try:
+                    game_date = date.fromisoformat(normalize_date(row.Date))
+                    snapshot_date = game_date - timedelta(days=1)
+                except (ValueError, OverflowError):
+                    invalid_date += 1
                     continue
 
-                game = build_game_features(team_df, row.Home, row.Away, index_map)
-                if game is None:
+                team_df = fetch_team_table(teams_con, snapshot_date.isoformat())
+                if team_df is None:
+                    missing_snapshot += 1
                     continue
+
+                game = build_game_features(team_df, row.Home, row.Away, season_key)
+                if game is None:
+                    unusable_snapshot += 1
+                    continue
+
+                # Snapshot dates describe the feature cutoff, not the game.
+                for field in ("Date", "Date.1"):
+                    if field in game.index:
+                        game[field] = game_date.isoformat()
 
                 scores.append(row.Points)
                 ou_values.append(row.OU)
@@ -159,6 +143,14 @@ def main():
                     ou_cover.append(2)
 
                 games.append(game)
+
+            joined = len(games) - first_game
+            print(
+                f"Historical join {season_key}: odds={len(odds_df)}, joined={joined}, "
+                f"excluded={len(odds_df) - joined} (invalid game date={invalid_date}, "
+                f"missing prior-day snapshot={missing_snapshot}, "
+                f"unusable prior-day snapshot={unusable_snapshot})."
+            )
 
     if not games:
         print("No game rows produced. Check odds and team tables.")
@@ -178,9 +170,35 @@ def main():
             continue
         frame[field] = frame[field].astype(float)
 
-    with sqlite3.connect(OUTPUT_DB_PATH) as con:
-        frame.to_sql(OUTPUT_TABLE, con, if_exists="replace", index=False)
+    if output_db is None:
+        output_con = sqlite3.connect(OUTPUT_DB_PATH)
+        if_exists = "replace"
+    else:
+        # Reserve the path exclusively in case it appeared during the build.
+        with output_db.open("xb"):
+            pass
+        output_con = sqlite3.connect(f"{output_db.absolute().as_uri()}?mode=rw", uri=True)
+        if_exists = "fail"
+
+    with closing(output_con) as con, con:
+        frame.to_sql(OUTPUT_TABLE, con, if_exists=if_exists, index=False)
+
+
+def cli():
+    parser = argparse.ArgumentParser(description="Build the retrospective pregame dataset.")
+    parser.add_argument(
+        "--output-db", metavar="PATH", type=Path,
+        help="Write to a new SQLite file; existing paths are refused (default: replace the dataset table in Data/dataset.sqlite).",
+    )
+    args = parser.parse_args()
+    if args.output_db is None:
+        main()
+    else:
+        try:
+            main(args.output_db)
+        except FileExistsError:
+            parser.error(f"output database already exists: {args.output_db}")
 
 
 if __name__ == "__main__":
-    main()
+    cli()

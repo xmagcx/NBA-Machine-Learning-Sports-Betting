@@ -1,0 +1,9 @@
+# Historical odds backfill
+
+`python src/Process-Data/Get_Odds_Data.py --backfill --season 2025-26` checks every configured season date through yesterday, including dates already in the odds database. `--season` limits the check to one configured season; `--sportsbook` selects the quotes to fetch. This command writes to the odds database. The default incremental fetch starts after the latest stored date for the current season and checks through today; use backfill to revisit partial historical dates.
+
+Both paths only append missing matchups. They do not overwrite stored scores, quotes, or rest values, or remove old duplicates. Neither the installed `sbrscrape.Scoreboard.games` interface nor the legacy table exposes a stable game ID, so the key is the fetch date plus the ordered home and away names (ignoring case and extra whitespace). Name aliases and swapped home/away designations are not reconciled; distinct games with the same keyed matchup on one date cannot be distinguished.
+
+Both paths require the provider's explicit `Final` status (case-insensitive), integer scores, and non-null odds fields for the selected sportsbook before writing a new result. A missing or unrecognized status is reported and skipped; elapsed time and populated scores do not establish finality. Empty or unavailable scoreboards do not establish that a date is complete. Rest uses earlier dates only. Existing rows count as historical appearances without being revalidated. A fetched final game counts toward later rest in the same run even if its odds are missing, but it is not recorded separately for future runs. Later stored rows are not recalculated.
+
+Neither a final game status nor the date of a fetch proves when the odds were observed. Legacy and newly fetched quotes lack observation timestamps and are **not verified pregame**. Do not use them as cutoff-verified model inputs or market benchmarks.
