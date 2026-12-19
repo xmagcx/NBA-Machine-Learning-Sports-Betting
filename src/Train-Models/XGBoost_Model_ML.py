@@ -15,38 +15,30 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(1, str(BASE_DIR))
 
 from src.Utils.Temporal_Evaluation import evaluation_slices, sort_by_game_date, walk_forward_slices
+from src.Utils.XGBoost_Feature_Contract import (
+    DEFAULT_DATASET, open_dataset_readonly, store_feature_contract, training_columns,
+)
 
 DATASET_DB = BASE_DIR / "Data" / "dataset.sqlite"
 MODEL_DIR = BASE_DIR / "Models" / "XGBoost_Models"
 
-DEFAULT_DATASET = "dataset_2012-26"
 TARGET_COLUMN = "Home-Team-Win"
 DATE_COLUMN = "Date"
-DROP_COLUMNS = [
-    "index",
-    "Score",
-    "Home-Team-Win",
-    "TEAM_NAME",
-    "Date",
-    "index.1",
-    "TEAM_NAME.1",
-    "Date.1",
-    "OU-Cover",
-    "OU",
-]
+MODEL_KIND = "ML"
 NUM_CLASSES = 2
 
 
-def load_dataset(dataset_name):
-    with sqlite3.connect(DATASET_DB) as con:
-        return pd.read_sql_query(f'SELECT * FROM "{dataset_name}"', con)
+def load_dataset(dataset_name, dataset_db=None):
+    table = dataset_name.replace('"', '""')
+    with open_dataset_readonly(DATASET_DB if dataset_db is None else dataset_db) as con:
+        return pd.read_sql_query(f'SELECT * FROM "{table}"', con)
 
 
 def prepare_data(df):
     data, days = sort_by_game_date(df, DATE_COLUMN)
     y = data[TARGET_COLUMN].astype(int).to_numpy()
-    X = data.drop(columns=DROP_COLUMNS, errors="ignore").astype(float).to_numpy()
-    return X, y, days
+    columns = training_columns(list(data.columns), MODEL_KIND)
+    return data.loc[:, columns].astype(float), y, days
 
 
 def compute_sample_weights(y, num_classes):
@@ -129,6 +121,8 @@ def walk_forward_cv_loss(X, y, folds, params, num_boost_round):
 def main():
     parser = argparse.ArgumentParser(description="Train XGBoost moneyline model with walk-forward CV.")
     parser.add_argument("--dataset", default=DEFAULT_DATASET, help="Dataset table name.")
+    parser.add_argument("--dataset-db", type=Path, help="Existing SQLite dataset to read (default: Data/dataset.sqlite).")
+    parser.add_argument("--model-dir", type=Path, default=MODEL_DIR, help="Output directory for the model and calibration (default: Models/XGBoost_Models).")
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     parser.add_argument("--trials", type=int, default=100, help="Number of parameter trials.")
     parser.add_argument("--splits", type=int, default=5, help="Walk-forward CV splits over whole game dates (minimum: 2).")
@@ -140,13 +134,20 @@ def main():
     )
     args = parser.parse_args()
 
-    df = load_dataset(args.dataset)
+    try:
+        if args.dataset_db is None:
+            df = load_dataset(args.dataset)
+        else:
+            df = load_dataset(args.dataset, args.dataset_db)
+    except (OSError, sqlite3.Error, pd.errors.DatabaseError) as error:
+        parser.error(f"Cannot read dataset database {args.dataset_db or DATASET_DB}: {error}")
     if df.empty:
         print(f"No rows found for dataset {args.dataset}.")
         return
 
     try:
-        X, y, days = prepare_data(df)
+        features, y, days = prepare_data(df)
+        X = features.to_numpy()
         fit, validation, calibration, test = evaluation_slices(
             days, args.splits, calibrate=args.calibration != "none",
         )
@@ -226,13 +227,14 @@ def main():
         f"_a{format_param(params['alpha'])}"
         f"_nb{best['num_boost_round']}.json"
     )
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    model_path = MODEL_DIR / model_name
+    args.model_dir.mkdir(parents=True, exist_ok=True)
+    model_path = args.model_dir / model_name
+    store_feature_contract(best_model, MODEL_KIND, features.columns)
     best_model.save_model(str(model_path))
     print(f"Saved model: {model_path}")
 
     if calibrator is not None:
-        calibration_path = MODEL_DIR / f"{model_path.stem}_calibration.pkl"
+        calibration_path = model_path.with_name(f"{model_path.stem}_calibration.pkl")
         joblib.dump(calibrator, calibration_path)
         print(f"Saved calibration: {calibration_path}")
 

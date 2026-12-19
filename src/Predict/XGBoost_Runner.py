@@ -1,38 +1,26 @@
-import re
+import sys
 from pathlib import Path
 
 import joblib
 import numpy as np
-import pandas as pd
 import xgboost as xgb
 from colorama import Fore, Style, init, deinit
 from src.Utils import Expected_Value
 from src.Utils import Kelly_Criterion as kc
+from src.Utils.XGBoost_Feature_Contract import (
+    feature_mismatch, live_feature_frames, model_columns, select_compatible_model,
+)
 
 
 init()
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 MODEL_DIR = BASE_DIR / "Models" / "XGBoost_Models"
-ACCURACY_PATTERN = re.compile(r"XGBoost_(\d+(?:\.\d+)?)%_")
 
 xgb_ml = None
 xgb_uo = None
 xgb_ml_calibrator = None
 xgb_uo_calibrator = None
-
-
-def _select_model_path(kind):
-    candidates = list(MODEL_DIR.glob(f"*{kind}*.json"))
-    if not candidates:
-        raise FileNotFoundError(f"No XGBoost {kind} model found in {MODEL_DIR}")
-
-    def score(path):
-        match = ACCURACY_PATTERN.search(path.name)
-        accuracy = float(match.group(1)) if match else 0.0
-        return (path.stat().st_mtime, accuracy)
-
-    return max(candidates, key=score)
 
 
 def _load_calibrator(model_path):
@@ -45,24 +33,27 @@ def _load_calibrator(model_path):
         return None
 
 
-def _load_models():
+def _load_models(frame_ml, frame_uo):
     global xgb_ml, xgb_uo, xgb_ml_calibrator, xgb_uo_calibrator
-    if xgb_ml is None:
-        ml_path = _select_model_path("ML")
-        xgb_ml = xgb.Booster()
-        xgb_ml.load_model(str(ml_path))
-        xgb_ml_calibrator = _load_calibrator(ml_path)
-    if xgb_uo is None:
-        uo_path = _select_model_path("UO")
-        xgb_uo = xgb.Booster()
-        xgb_uo.load_model(str(uo_path))
-        xgb_uo_calibrator = _load_calibrator(uo_path)
+    if xgb_ml is not None and xgb_uo is not None:
+        return
+    loaded = []
+    for kind, frame in (("ML", frame_ml), ("UO", frame_uo)):
+        booster, path, _, rejected = select_compatible_model(MODEL_DIR, kind, list(frame.columns))
+        for reason in rejected:
+            print(f"Skipping XGBoost candidate: {reason}", file=sys.stderr)
+        loaded.append((booster, path))
+    # Don't cache either model if the pair failed the load-time checks.
+    (xgb_ml, ml_path), (xgb_uo, uo_path) = loaded
+    xgb_ml_calibrator = _load_calibrator(ml_path)
+    xgb_uo_calibrator = _load_calibrator(uo_path)
 
 
-def _predict_probs(model, data, calibrator=None):
+def _predict_probs(model, frame, calibrator=None):
+    values = frame.to_numpy(dtype=float)
     if calibrator is not None:
-        return calibrator.predict_proba(data)
-    return model.predict(xgb.DMatrix(data))
+        return calibrator.predict_proba(values)
+    return model.predict(xgb.DMatrix(values, feature_names=model.feature_names))
 
 
 def _format_game_line(home_team, away_team, winner_is_home, winner_confidence, under_over, ou_value, ou_confidence):
@@ -140,18 +131,18 @@ def _print_expected_value(
 
 
 def xgb_runner(data, todays_games_uo, frame_ml, games, home_team_odds, away_team_odds, kelly_criterion):
-    _load_models()
-
-    frame_uo = frame_ml.copy()
-    frame_uo["OU"] = np.asarray(todays_games_uo, dtype=float)
-
+    # Keep the main.py signature, but an unnamed array cannot establish order.
     try:
-        ml_predictions_array = _predict_probs(xgb_ml, data, xgb_ml_calibrator)
-        ou_predictions_array = _predict_probs(
-            xgb_uo,
-            frame_uo.values.astype(float),
-            xgb_uo_calibrator,
-        )
+        frame_ml, frame_uo = live_feature_frames(frame_ml, np.asarray(todays_games_uo, dtype=float))
+        _load_models(frame_ml, frame_uo)
+        for kind, model, frame in (("ML", xgb_ml, frame_ml), ("UO", xgb_uo, frame_uo)):
+            expected = model_columns(model, kind, "selected for live prediction")
+            problem = feature_mismatch(expected, list(frame.columns), expected_source="model")
+            if problem:
+                raise ValueError(f"XGBoost {kind} {problem}. Check the live feature schema or retrain with the current {kind} trainer.")
+
+        ml_predictions_array = _predict_probs(xgb_ml, frame_ml, xgb_ml_calibrator)
+        ou_predictions_array = _predict_probs(xgb_uo, frame_uo, xgb_uo_calibrator)
 
         for idx, game in enumerate(games):
             home_team, away_team = game
