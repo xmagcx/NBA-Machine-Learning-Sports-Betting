@@ -1,10 +1,12 @@
 import importlib.util
+import io
 import sqlite3
-from contextlib import closing
 import tempfile
 import unittest
+from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import pandas as pd
 
@@ -53,73 +55,78 @@ class TestCreateGames(unittest.TestCase):
         self.assertIsNone(result)
 
     def test_main_writes_dataset(self):
-        config = {
-            "create-games": {
-                "2023-24": {
-                    "start_date": "2023-10-23",
-                    "end_date": "2024-04-28",
-                }
-            }
+        accepted = {
+            "Date": "2025-01-01",
+            "Home": "Team A",
+            "Away": "Team B",
+            "OU": 210.5,
+            "Points": 205.0,
+            "Win_Margin": 5,
+            "Days_Rest_Home": 2,
+            "Days_Rest_Away": 4,
         }
         odds_rows = [
-            {
-                "Date": "2025-01-02",
-                "Home": "Team A",
-                "Away": "Team B",
-                "OU": 210.5,
-                "Points": 205.0,
-                "Win_Margin": 5,
-                "Days_Rest_Home": 2,
-                "Days_Rest_Away": 4,
-            }
+            {**accepted, "Date": "2025-01-03", "Points": 999},  # No Jan 2 snapshot.
+            {**accepted, "Away": "Unknown"},
+            accepted,
+            {**accepted, "Date": None},
+            {**accepted, "Date": "2025-01-05"},  # Jan 4 snapshot is incomplete.
         ]
-        team_df = pd.DataFrame(
-            {
-                "TEAM_ID": list(range(30)),
-                "TEAM_NAME": [f"Team {i}" for i in range(30)],
-                "STAT_A": list(range(30)),
-            }
-        )
+        team_df = pd.DataFrame({
+            "TEAM_ID": range(30),
+            "TEAM_NAME": [f"Team {i}" for i in range(30)],
+            "STAT_A": range(30),
+        })
+        stdout, stderr = io.StringIO(), io.StringIO()
 
         with tempfile.TemporaryDirectory() as tmpdir:
             odds_path = Path(tmpdir) / "odds.sqlite"
             teams_path = Path(tmpdir) / "teams.sqlite"
             out_path = Path(tmpdir) / "out.sqlite"
-
+            config_path = Path(tmpdir) / "config.toml"
+            config_path.write_text(
+                '[create-games."2024-25"]\n[create-games."2023-24"]\n', encoding="utf-8"
+            )
             with closing(sqlite3.connect(odds_path)) as con, con:
-                pd.DataFrame(odds_rows).to_sql("2023-24", con, if_exists="replace", index=False)
+                pd.DataFrame(odds_rows).to_sql("2024-25", con, index=False)
+                pd.DataFrame([{**accepted, "Date": "2024-01-01"}]).to_sql("2023-24", con, index=False)
             with closing(sqlite3.connect(teams_path)) as con, con:
-                team_df.to_sql("2025-01-02", con, if_exists="replace", index=False)
+                for date, stats in (
+                    ("2024-12-31", team_df),
+                    ("2025-01-01", team_df.assign(STAT_A=999)),
+                    ("2025-01-03", team_df.assign(STAT_A=999)),
+                    ("2025-01-04", team_df.iloc[:-1]),
+                ):
+                    stats.assign(Date=date).to_sql(date, con, index=False)
 
-            original_config_path = create_games.CONFIG_PATH
-            original_odds_path = create_games.ODDS_DB_PATH
-            original_teams_path = create_games.TEAMS_DB_PATH
-            original_output_path = create_games.OUTPUT_DB_PATH
-            original_output_table = create_games.OUTPUT_TABLE
-            original_team_map = create_games.TEAM_INDEX_BY_SEASON
+            with patch.multiple(
+                create_games,
+                CONFIG_PATH=config_path,
+                ODDS_DB_PATH=odds_path,
+                TEAMS_DB_PATH=teams_path,
+                OUTPUT_DB_PATH=out_path,
+                OUTPUT_TABLE="dataset_test",
+                TEAM_INDEX_BY_SEASON={"2024-25": {"Team A": 0, "Team B": 1}},
+            ), redirect_stdout(stdout), redirect_stderr(stderr):
+                self.assertIsNone(create_games.main())
 
-            try:
-                create_games.CONFIG_PATH = Path(tmpdir) / "config.toml"
-                create_games.ODDS_DB_PATH = odds_path
-                create_games.TEAMS_DB_PATH = teams_path
-                create_games.OUTPUT_DB_PATH = out_path
-                create_games.OUTPUT_TABLE = "dataset_test"
-                create_games.TEAM_INDEX_BY_SEASON = {"2023-24": {"Team A": 0, "Team B": 1}}
+            with closing(sqlite3.connect(out_path)) as con, con:
+                df = pd.read_sql_query('SELECT * FROM "dataset_test"', con)
 
-                with create_games.CONFIG_PATH.open("w", encoding="utf-8") as config_file:
-                    create_games.toml.dump(config, config_file)
-                create_games.main()
-
-                with closing(sqlite3.connect(out_path)) as con, con:
-                    df = pd.read_sql_query('SELECT * FROM "dataset_test"', con)
-            finally:
-                create_games.CONFIG_PATH = original_config_path
-                create_games.ODDS_DB_PATH = original_odds_path
-                create_games.TEAMS_DB_PATH = original_teams_path
-                create_games.OUTPUT_DB_PATH = original_output_path
-                create_games.OUTPUT_TABLE = original_output_table
-                create_games.TEAM_INDEX_BY_SEASON = original_team_map
-
-        self.assertEqual(len(df.index), 1)
-        self.assertIn("Score", df.columns)
-        self.assertIn("OU-Cover", df.columns)
+        self.assertEqual(df.columns.tolist(), [
+            "TEAM_NAME", "STAT_A", "Date", "TEAM_NAME.1", "STAT_A.1", "Date.1",
+            "Score", "Home-Team-Win", "OU", "OU-Cover", "Days-Rest-Home", "Days-Rest-Away",
+        ])
+        self.assertEqual(df.values.tolist(), [[
+            "Team 0", 0.0, "2025-01-01", "Team 1", 1.0, "2025-01-01",
+            205.0, 1.0, 210.5, 0.0, 2.0, 4.0,
+        ]])
+        self.assertEqual(stdout.getvalue(), (
+            "2024-25\n"
+            "Historical join 2024-25: odds=5, joined=1, excluded=4 "
+            "(invalid game date=1, missing prior-day snapshot=1, unusable prior-day snapshot=2).\n"
+            "2023-24\n"
+            "Historical join 2023-24: odds=1, joined=0, excluded=1 "
+            "(invalid game date=0, missing prior-day snapshot=1, unusable prior-day snapshot=0).\n"
+        ))
+        self.assertEqual(stderr.getvalue(), "")

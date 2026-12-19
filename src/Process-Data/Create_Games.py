@@ -1,6 +1,6 @@
 import sqlite3
 from contextlib import closing
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -138,16 +138,31 @@ def main():
                 continue
 
             index_map = get_team_index_map(season_key)
+            first_game = len(games)
+            invalid_date = missing_snapshot = unusable_snapshot = 0
 
             for row in odds_df.itertuples(index=False):
-                date_str = normalize_date(row.Date)
-                team_df = fetch_team_table(teams_con, date_str)
+                try:
+                    game_date = date.fromisoformat(normalize_date(row.Date))
+                    snapshot_date = game_date - timedelta(days=1)
+                except (ValueError, OverflowError):
+                    invalid_date += 1
+                    continue
+
+                team_df = fetch_team_table(teams_con, snapshot_date.isoformat())
                 if team_df is None:
+                    missing_snapshot += 1
                     continue
 
                 game = build_game_features(team_df, row.Home, row.Away, index_map)
                 if game is None:
+                    unusable_snapshot += 1
                     continue
+
+                # Snapshot dates describe the feature cutoff, not the game.
+                for field in ("Date", "Date.1"):
+                    if field in game.index:
+                        game[field] = game_date.isoformat()
 
                 scores.append(row.Points)
                 ou_values.append(row.OU)
@@ -163,6 +178,14 @@ def main():
                     ou_cover.append(2)
 
                 games.append(game)
+
+            joined = len(games) - first_game
+            print(
+                f"Historical join {season_key}: odds={len(odds_df)}, joined={joined}, "
+                f"excluded={len(odds_df) - joined} (invalid game date={invalid_date}, "
+                f"missing prior-day snapshot={missing_snapshot}, "
+                f"unusable prior-day snapshot={unusable_snapshot})."
+            )
 
     if not games:
         print("No game rows produced. Check odds and team tables.")
