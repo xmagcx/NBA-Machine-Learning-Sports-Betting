@@ -1,9 +1,12 @@
 from datetime import date
 import json
 import os
+import sys
+from math import isfinite
+from pathlib import Path
 from flask import Flask, render_template,jsonify
 from functools import lru_cache
-import subprocess, requests, re, time
+import subprocess, requests, time
 
 
 @lru_cache()
@@ -21,35 +24,63 @@ def fetch_betmgm(ttl_hash=None):
     del ttl_hash
     return fetch_game_data(sportsbook="betmgm")
 
-def fetch_game_data(sportsbook="fanduel"):
-    cmd = ["python", "main.py", "-xgb", f"-odds={sportsbook}"]
-    stdout = subprocess.check_output(cmd, cwd="../").decode()
-    data_re = re.compile(r'\n(?P<home_team>[\w ]+)(\((?P<home_confidence>[\d+\.]+)%\))? vs (?P<away_team>[\w ]+)(\((?P<away_confidence>[\d+\.]+)%\))?: (?P<ou_pick>OVER|UNDER) (?P<ou_value>[\d+\.]+) (\((?P<ou_confidence>[\d+\.]+)%\))?', re.MULTILINE)
-    ev_re = re.compile(r'(?P<team>[\w ]+) EV: (?P<ev>[-\d+\.]+)', re.MULTILINE)
-    odds_re = re.compile(r'(?P<away_team>[\w ]+) \((?P<away_team_odds>-?\d+)\) @ (?P<home_team>[\w ]+) \((?P<home_team_odds>-?\d+)\)', re.MULTILINE)
-    games = {}
-    for match in data_re.finditer(stdout):
-        game_dict = {'away_team': match.group('away_team').strip(),
-                     'home_team': match.group('home_team').strip(),
-                     'away_confidence': match.group('away_confidence'),
-                     'home_confidence': match.group('home_confidence'),
-                     'ou_pick': match.group('ou_pick'),
-                     'ou_value': match.group('ou_value'),
-                     'ou_confidence': match.group('ou_confidence')}
-        for ev_match in ev_re.finditer(stdout):
-            if ev_match.group('team') == game_dict['away_team']:
-                game_dict['away_team_ev'] = ev_match.group('ev')
-            if ev_match.group('team') == game_dict['home_team']:
-                game_dict['home_team_ev'] = ev_match.group('ev')
-        for odds_match in odds_re.finditer(stdout):
-            if odds_match.group('away_team') == game_dict['away_team']:
-                game_dict['away_team_odds'] = odds_match.group('away_team_odds')
-            if odds_match.group('home_team') == game_dict['home_team']:
-                game_dict['home_team_odds'] = odds_match.group('home_team_odds')
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PREDICTION_TIMEOUT = 60
 
-        print(json.dumps(game_dict, sort_keys=True, indent=4))
-        games[f"{game_dict['away_team']}:{game_dict['home_team']}"] = game_dict
+
+def _finite_number(value):
+    return type(value) in (int, float) and isfinite(value)
+
+
+def _template_predictions(payload):
+    if type(payload['version']) is not int or payload['version'] != 1:
+        raise ValueError('Unsupported prediction version')
+    rows = payload['models']['xgboost']
+    if not isinstance(rows, list):
+        raise ValueError('Expected XGBoost prediction list')
+
+    games = {}
+    for row in rows:
+        home, away = row['home_team'], row['away_team']
+        if (not all(isinstance(team, str) and team.strip() for team in (home, away)) or home == away
+                or row['winner'] not in ('home', 'away') or row['ou_pick'] not in ('UNDER', 'OVER', 'PUSH')
+                or not _finite_number(row['ou_value'])):
+            raise ValueError('Invalid matchup or pick')
+        fields = ['home_team', 'away_team', 'ou_pick', 'ou_value']
+        for key in ('home_confidence', 'away_confidence', 'ou_confidence'):
+            if not _finite_number(row[key]) or not 0 <= row[key] <= 100:
+                raise ValueError('Invalid confidence')
+            fields.append(key)
+        for side in ('home', 'away'):
+            odds_key, ev_key = f'{side}_team_odds', f'{side}_team_ev'
+            odds, ev = row[odds_key], row[ev_key]
+            if odds is None:
+                if ev is not None:
+                    raise ValueError('Expected null EV without odds')
+            elif type(odds) is not int or not odds or not _finite_number(ev):
+                raise ValueError('Invalid odds or EV')
+            fields.extend((odds_key, ev_key))
+        key = f'{away}:{home}'
+        if key in games:
+            raise ValueError('Duplicate matchup')
+        games[key] = {field: row[field] for field in fields}
     return games
+
+
+def fetch_game_data(sportsbook="fanduel"):
+    cmd = [sys.executable, str(REPO_ROOT / 'main.py'), '-xgb', f'-odds={sportsbook}', '--json']
+    schedule = os.environ.get('NBA_SCHEDULE_PATH', '').strip()
+    if schedule:
+        cmd.extend(['--schedule', str(REPO_ROOT / schedule)])
+    try:
+        result = subprocess.run(
+            cmd, cwd=REPO_ROOT, timeout=PREDICTION_TIMEOUT, stdin=subprocess.DEVNULL,
+            capture_output=True, encoding='utf-8', check=True,
+        )
+        return _template_predictions(json.loads(result.stdout))
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, OverflowError):
+        app.logger.warning("Predictions unavailable for %s.", sportsbook)
+        return {}
 
 
 def get_ttl_hash(seconds=600):

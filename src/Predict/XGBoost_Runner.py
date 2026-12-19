@@ -3,9 +3,8 @@ from pathlib import Path
 
 import numpy as np
 import xgboost as xgb
-from colorama import Fore, Style, init, deinit
-from src.Utils import Expected_Value
-from src.Utils import Kelly_Criterion as kc
+from colorama import init
+from src.Utils.Prediction_Output import build_results, print_results
 from src.Utils.XGBoost_Calibration import load_calibrator
 from src.Utils.XGBoost_Feature_Contract import (
     feature_mismatch, live_feature_frames, model_columns, select_compatible_model,
@@ -44,119 +43,22 @@ def _predict_probs(model, frame, calibrator=None):
     return model.predict(xgb.DMatrix(values, feature_names=model.feature_names))
 
 
-def _format_game_line(home_team, away_team, winner_is_home, winner_confidence, under_over, ou_value, ou_confidence):
-    winner_team = home_team if winner_is_home else away_team
-    loser_team = away_team if winner_is_home else home_team
-    winner_color = Fore.GREEN if winner_is_home else Fore.RED
-    loser_color = Fore.RED if winner_is_home else Fore.GREEN
-    ou_label = "UNDER" if under_over == 0 else "OVER"
-    ou_color = Fore.MAGENTA if under_over == 0 else Fore.BLUE
-    return (
-        f"{winner_color}{winner_team}{Style.RESET_ALL}"
-        f"{Fore.CYAN} ({winner_confidence}%)"
-        f"{Style.RESET_ALL} vs {loser_color}{loser_team}{Style.RESET_ALL}: "
-        f"{ou_color}{ou_label} {Style.RESET_ALL}{ou_value}"
-        f"{Style.RESET_ALL}{Fore.CYAN} ({ou_confidence}%)"
-        f"{Style.RESET_ALL}"
-    )
-
-
-def _print_expected_value(
-    games,
-    ml_predictions_array,
-    home_team_odds,
-    away_team_odds,
-    kelly_criterion,
-):
-    if kelly_criterion:
-        print("------------Expected Value & Kelly Criterion-----------")
-    else:
-        print("---------------------Expected Value--------------------")
-    for idx, game in enumerate(games):
-        home_team, away_team = game
-        ev_home = ev_away = 0
-        if home_team_odds[idx] and away_team_odds[idx]:
-            ev_home = float(
-                Expected_Value.expected_value(
-                    ml_predictions_array[idx][1],
-                    int(home_team_odds[idx]),
-                )
-            )
-            ev_away = float(
-                Expected_Value.expected_value(
-                    ml_predictions_array[idx][0],
-                    int(away_team_odds[idx]),
-                )
-            )
-        expected_value_colors = {
-            "home_color": Fore.GREEN if ev_home > 0 else Fore.RED,
-            "away_color": Fore.GREEN if ev_away > 0 else Fore.RED,
-        }
-        bankroll_descriptor = " Fraction of Bankroll: "
-        bankroll_fraction_home = bankroll_descriptor + str(
-            kc.calculate_kelly_criterion(home_team_odds[idx], ml_predictions_array[idx][1])
-        ) + "%"
-        bankroll_fraction_away = bankroll_descriptor + str(
-            kc.calculate_kelly_criterion(away_team_odds[idx], ml_predictions_array[idx][0])
-        ) + "%"
-
-        print(
-            home_team
-            + " EV: "
-            + expected_value_colors["home_color"]
-            + str(ev_home)
-            + Style.RESET_ALL
-            + (bankroll_fraction_home if kelly_criterion else "")
-        )
-        print(
-            away_team
-            + " EV: "
-            + expected_value_colors["away_color"]
-            + str(ev_away)
-            + Style.RESET_ALL
-            + (bankroll_fraction_away if kelly_criterion else "")
-        )
-
-
-def xgb_runner(data, todays_games_uo, frame_ml, games, home_team_odds, away_team_odds, kelly_criterion):
+def xgb_runner(data, todays_games_uo, frame_ml, games, home_team_odds, away_team_odds, kelly_criterion, *, structured=False):
     # Keep the main.py signature, but an unnamed array cannot establish order.
-    try:
-        frame_ml, frame_uo = live_feature_frames(frame_ml, np.asarray(todays_games_uo, dtype=float))
-        _load_models(frame_ml, frame_uo)
-        for kind, model, frame in (("ML", xgb_ml, frame_ml), ("UO", xgb_uo, frame_uo)):
-            expected = model_columns(model, kind, "selected for live prediction")
-            problem = feature_mismatch(expected, list(frame.columns), expected_source="model")
-            if problem:
-                raise ValueError(f"XGBoost {kind} {problem}. Check the live feature schema or retrain with the current {kind} trainer.")
+    frame_ml, frame_uo = live_feature_frames(frame_ml, np.asarray(todays_games_uo, dtype=float))
+    _load_models(frame_ml, frame_uo)
+    for kind, model, frame in (("ML", xgb_ml, frame_ml), ("UO", xgb_uo, frame_uo)):
+        expected = model_columns(model, kind, "selected for live prediction")
+        problem = feature_mismatch(expected, list(frame.columns), expected_source="model")
+        if problem:
+            raise ValueError(f"XGBoost {kind} {problem}. Check the live feature schema or retrain with the current {kind} trainer.")
 
-        ml_predictions_array = _predict_probs(xgb_ml, frame_ml, xgb_ml_calibrator)
-        ou_predictions_array = _predict_probs(xgb_uo, frame_uo, xgb_uo_calibrator)
+    ml_predictions_array = _predict_probs(xgb_ml, frame_ml, xgb_ml_calibrator)
+    ou_predictions_array = _predict_probs(xgb_uo, frame_uo, xgb_uo_calibrator)
 
-        for idx, game in enumerate(games):
-            home_team, away_team = game
-            winner = int(np.argmax(ml_predictions_array[idx]))
-            under_over = int(np.argmax(ou_predictions_array[idx]))
-            winner_confidence = round(ml_predictions_array[idx][winner] * 100, 1)
-            ou_confidence = round(ou_predictions_array[idx][under_over] * 100, 1)
-
-            print(
-                _format_game_line(
-                    home_team,
-                    away_team,
-                    winner_is_home=(winner == 1),
-                    winner_confidence=winner_confidence,
-                    under_over=under_over,
-                    ou_value=todays_games_uo[idx],
-                    ou_confidence=ou_confidence,
-                )
-            )
-
-        _print_expected_value(
-            games,
-            ml_predictions_array,
-            home_team_odds,
-            away_team_odds,
-            kelly_criterion,
-        )
-    finally:
-        deinit()
+    results = build_results(
+        games, todays_games_uo, home_team_odds, away_team_odds, ml_predictions_array, ou_predictions_array,
+    )
+    if structured:
+        return results
+    print_results(results, todays_games_uo, ml_predictions_array, kelly_criterion, winner_first=True)

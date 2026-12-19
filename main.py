@@ -1,5 +1,8 @@
 import argparse
+import json
 import sys
+from contextlib import redirect_stdout
+from math import isfinite
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -84,7 +87,7 @@ def load_schedule(path=None):
     return schedule
 
 
-def resolve_games(odds, sportsbook):
+def resolve_games(odds, sportsbook, *, quiet=False):
     if odds:
         games = create_todays_games_from_odds(odds)
         if len(games) == 0:
@@ -99,6 +102,8 @@ def resolve_games(odds, sportsbook):
             )
             print(Style.RESET_ALL)
             return games, None
+        if quiet:
+            return games, odds
         print(f"------------------{sportsbook} odds data------------------")
         for game_key in odds.keys():
             home_team, away_team = game_key.split(":")
@@ -113,25 +118,58 @@ def resolve_games(odds, sportsbook):
 
 
 def run_models(data, normalized_data, todays_games_uo, frame_ml, games, home_team_odds, away_team_odds, args):
-    if args.xgb:
-        print("---------------XGBoost Model Predictions---------------")
-        XGBoost_Runner.xgb_runner(
-            data, todays_games_uo, frame_ml, games, home_team_odds, away_team_odds, args.kc
-        )
-        print("-------------------------------------------------------")
-    if args.nn:
-        print("------------Neural Network Model Predictions-----------")
-        NN_Runner.nn_runner(
-            normalized_data, todays_games_uo, frame_ml, games, home_team_odds, away_team_odds, args.kc
-        )
-        print("-------------------------------------------------------")
+    structured = getattr(args, 'json', False)
+    models = {}
+    for enabled, key, runner, inputs, banner in (
+        (args.xgb, 'xgboost', XGBoost_Runner.xgb_runner, data, "---------------XGBoost Model Predictions---------------"),
+        (args.nn, 'nn', NN_Runner.nn_runner, normalized_data, "------------Neural Network Model Predictions-----------"),
+    ):
+        if not enabled:
+            continue
+        params = (inputs, todays_games_uo, frame_ml, games, home_team_odds, away_team_odds, args.kc)
+        if structured:
+            models[key] = runner(*params, structured=True) if games else []
+        else:
+            print(banner)
+            runner(*params)
+            print("-------------------------------------------------------")
+    return models
 
 
 def main(args):
+    if not getattr(args, 'json', False):
+        return _predict(args)
+    if not args.odds:
+        print("Cannot predict: --json requires automated sportsbook odds (-odds).", file=sys.stderr)
+        return 1
+    if not (args.A or args.xgb or args.nn):
+        print("Cannot predict: --json requires -xgb, -nn, or -A.", file=sys.stderr)
+        return 1
+    # Third-party progress output must not share stdout with the response.
+    try:
+        with redirect_stdout(sys.stderr):
+            result = _predict(args)
+        if result == 1:
+            return 1
+        payload = json.dumps({'version': 1, 'models': result}, allow_nan=False)
+    except (KeyError, ValueError) as exc:
+        print(f"Cannot predict: {exc}", file=sys.stderr)
+        return 1
+    print(payload)
+
+
+def _predict(args):
+    structured = getattr(args, 'json', False)
     odds = None
     if args.odds:
         odds = SbrOddsProvider(sportsbook=args.odds).get_odds()
-    games, odds = resolve_games(odds, args.odds)
+    if structured and not odds:
+        print(f"Cannot predict: no automated odds available for {args.odds}.", file=sys.stderr)
+        return 1
+    games, odds = resolve_games(odds, args.odds, quiet=True) if structured else resolve_games(odds, args.odds)
+    if structured and not odds:
+        print(f"Cannot predict: no usable automated odds available for {args.odds}.", file=sys.stderr)
+        return 1
     if games is None:
         return
 
@@ -152,9 +190,15 @@ def main(args):
     accepted_games, data, todays_games_uo, frame_ml, home_team_odds, away_team_odds = _build_prediction_batch(
         games, df, odds, schedule_df, today
     )
-    if not accepted_games:
+    if not accepted_games and not structured:
         print("No games with usable team stats.")
         return
+
+    if structured:
+        for (home, away), total in zip(accepted_games, todays_games_uo, strict=True):
+            if total is None or not isfinite(float(total)):
+                print(f"Cannot predict: no automated total available for {home} vs {away}.", file=sys.stderr)
+                return 1
 
     if args.A or args.xgb or args.nn:
         missing_rest = frame_ml[['Days-Rest-Home', 'Days-Rest-Away']].isna().any(axis=1)
@@ -171,8 +215,8 @@ def main(args):
         args.xgb = True
         args.nn = True
 
-    normalized_data = tf.keras.utils.normalize(data, axis=1) if args.nn else None
-    run_models(
+    normalized_data = tf.keras.utils.normalize(data, axis=1) if args.nn and accepted_games else None
+    result = run_models(
         data,
         normalized_data,
         todays_games_uo,
@@ -182,6 +226,8 @@ def main(args):
         away_team_odds,
         args,
     )
+    if structured:
+        return result
 
 
 if __name__ == "__main__":
@@ -195,5 +241,6 @@ if __name__ == "__main__":
     parser.add_argument('-odds', help='Sportsbook to fetch from. (fanduel, draftkings, betmgm, pointsbet, caesars, wynn, bet_rivers_ny')
     parser.add_argument('-kc', action='store_true', help='Calculates percentage of bankroll to bet based on model edge')
     parser.add_argument('--schedule', metavar='PATH', help='Local CSV with verified completed-game history')
+    parser.add_argument('--json', action='store_true', help='Emit one JSON v1 result; requires a model and automated -odds')
     args = parser.parse_args()
     sys.exit(main(args))

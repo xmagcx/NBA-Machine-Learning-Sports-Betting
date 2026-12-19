@@ -4,10 +4,9 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-from colorama import Fore, Style, init, deinit
+from colorama import init
 from keras.models import load_model
-from src.Utils import Expected_Value
-from src.Utils import Kelly_Criterion as kc
+from src.Utils.Prediction_Output import build_results, print_results
 from src.Utils.NN_Feature_Contract import live_frames, load_preprocessor, row_l2, sidecar_path, transform_live
 
 init()
@@ -100,7 +99,7 @@ def _select_model(kind, frame, normalized_data=None):
                      f"Use a loadable artifact with its matching sidecar or retrain with NN_Model_{trainer}.py.")
 
 
-def nn_runner(data, todays_games_uo, frame_ml, games, home_team_odds, away_team_odds, kelly_criterion):
+def nn_runner(data, todays_games_uo, frame_ml, games, home_team_odds, away_team_odds, kelly_criterion, *, structured=False):
     if not len(frame_ml) == len(todays_games_uo) == len(games) == len(home_team_odds) == len(away_team_odds):
         raise ValueError("NN prediction inputs must contain one row per game")
     frame_ml, frame_uo = live_frames(frame_ml, todays_games_uo)
@@ -109,72 +108,12 @@ def nn_runner(data, todays_games_uo, frame_ml, games, home_team_odds, away_team_
     for message in (*ml_diagnostics, *ou_diagnostics):
         print(message, file=sys.stderr)
 
-    ml_predictions_array = [ml_model.predict(np.array([row])) for row in ml_values]
-    ou_predictions_array = [ou_model.predict(np.array([row])) for row in ou_values]
-
-    count = 0
-    for game in games:
-        home_team = game[0]
-        away_team = game[1]
-        winner = int(np.argmax(ml_predictions_array[count]))
-        under_over = int(np.argmax(ou_predictions_array[count]))
-        winner_confidence = ml_predictions_array[count]
-        un_confidence = ou_predictions_array[count]
-        if winner == 1:
-            winner_confidence = round(winner_confidence[0][1] * 100, 1)
-            if under_over == 0:
-                un_confidence = round(ou_predictions_array[count][0][0] * 100, 1)
-                print(
-                    Fore.GREEN + home_team + Style.RESET_ALL + Fore.CYAN + f" ({winner_confidence}%)" + Style.RESET_ALL + ' vs ' + Fore.RED + away_team + Style.RESET_ALL + ': ' +
-                    Fore.MAGENTA + 'UNDER ' + Style.RESET_ALL + str(todays_games_uo[
-                                                                        count]) + Style.RESET_ALL + Fore.CYAN + f" ({un_confidence}%)" + Style.RESET_ALL)
-            else:
-                un_confidence = round(ou_predictions_array[count][0][1] * 100, 1)
-                print(
-                    Fore.GREEN + home_team + Style.RESET_ALL + Fore.CYAN + f" ({winner_confidence}%)" + Style.RESET_ALL + ' vs ' + Fore.RED + away_team + Style.RESET_ALL + ': ' +
-                    Fore.BLUE + 'OVER ' + Style.RESET_ALL + str(todays_games_uo[
-                                                                    count]) + Style.RESET_ALL + Fore.CYAN + f" ({un_confidence}%)" + Style.RESET_ALL)
-        else:
-            winner_confidence = round(winner_confidence[0][0] * 100, 1)
-            if under_over == 0:
-                un_confidence = round(ou_predictions_array[count][0][0] * 100, 1)
-                print(
-                    Fore.RED + home_team + Style.RESET_ALL + ' vs ' + Fore.GREEN + away_team + Style.RESET_ALL + Fore.CYAN + f" ({winner_confidence}%)" + Style.RESET_ALL + ': ' +
-                    Fore.MAGENTA + 'UNDER ' + Style.RESET_ALL + str(todays_games_uo[
-                                                                        count]) + Style.RESET_ALL + Fore.CYAN + f" ({un_confidence}%)" + Style.RESET_ALL)
-            else:
-                un_confidence = round(ou_predictions_array[count][0][1] * 100, 1)
-                print(
-                    Fore.RED + home_team + Style.RESET_ALL + ' vs ' + Fore.GREEN + away_team + Style.RESET_ALL + Fore.CYAN + f" ({winner_confidence}%)" + Style.RESET_ALL + ': ' +
-                    Fore.BLUE + 'OVER ' + Style.RESET_ALL + str(todays_games_uo[
-                                                                    count]) + Style.RESET_ALL + Fore.CYAN + f" ({un_confidence}%)" + Style.RESET_ALL)
-        count += 1
-    if kelly_criterion:
-        print("------------Expected Value & Kelly Criterion-----------")
-    else:
-        print("---------------------Expected Value--------------------")
-    count = 0
-    for game in games:
-        home_team = game[0]
-        away_team = game[1]
-        ev_home = ev_away = 0
-        if home_team_odds[count] and away_team_odds[count]:
-            ev_home = float(
-                Expected_Value.expected_value(ml_predictions_array[count][0][1], int(home_team_odds[count])))
-            ev_away = float(
-                Expected_Value.expected_value(ml_predictions_array[count][0][0], int(away_team_odds[count])))
-        expected_value_colors = {'home_color': Fore.GREEN if ev_home > 0 else Fore.RED,
-                                 'away_color': Fore.GREEN if ev_away > 0 else Fore.RED}
-        bankroll_descriptor = ' Fraction of Bankroll: '
-        bankroll_fraction_home = bankroll_descriptor + str(
-            kc.calculate_kelly_criterion(home_team_odds[count], ml_predictions_array[count][0][1])) + '%'
-        bankroll_fraction_away = bankroll_descriptor + str(
-            kc.calculate_kelly_criterion(away_team_odds[count], ml_predictions_array[count][0][0])) + '%'
-
-        print(home_team + ' EV: ' + expected_value_colors['home_color'] + str(ev_home) + Style.RESET_ALL + (
-            bankroll_fraction_home if kelly_criterion else ''))
-        print(away_team + ' EV: ' + expected_value_colors['away_color'] + str(ev_away) + Style.RESET_ALL + (
-            bankroll_fraction_away if kelly_criterion else ''))
-        count += 1
-
-    deinit()
+    predict_options = {"verbose": 0} if structured else {}
+    ml_predictions_array = [ml_model.predict(np.array([row]), **predict_options)[0] for row in ml_values]
+    ou_predictions_array = [ou_model.predict(np.array([row]), **predict_options)[0] for row in ou_values]
+    results = build_results(
+        games, todays_games_uo, home_team_odds, away_team_odds, ml_predictions_array, ou_predictions_array,
+    )
+    if structured:
+        return results
+    print_results(results, todays_games_uo, ml_predictions_array, kelly_criterion, winner_first=False)
