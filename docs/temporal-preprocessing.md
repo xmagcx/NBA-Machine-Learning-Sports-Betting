@@ -1,0 +1,10 @@
+# Chronological preprocessing for NN and logistic trainers
+
+Both moneyline and totals trainers require a valid ISO `Date` column for nonempty input. When a value includes a time and offset, the date written in the source determines the game day. Every game from that day stays in the same partition or fold.
+
+- **NN:** `--val-size` and `--test-size` reserve fractions of distinct game dates, not rows. The order is fit, validation, test, with at least one day in each. Only fit rows determine column medians; the existing per-row L2 normalization follows imputation. Validation loss selects the trial and epoch. The saved `.keras` name keeps its existing prefix and numeric score field, now using validation accuracy at the selected epoch. Test accuracy and loss are reported after the artifact is saved.
+- **Logistic:** The latest roughly 10% of dates are held for test. With `--calibration sigmoid` (default) or `isotonic`, roughly 10% of the remaining dates are reserved for calibration before walk-forward CV. With `--calibration none`, all pre-test dates can be used for CV and final fitting. `--splits` counts expanding-window folds on distinct game dates. Each fold fits its own medians and standard scaler; the final model refits both on the pre-calibration data (or all pre-test data without calibration). Calibration and test only transform using those fitted values. Test metrics do not select the model.
+
+Non-finite feature values are treated as missing. A feature missing throughout the fit partition uses zero as its fallback and retains its input position. Small histories may need more dates to support the requested partitions and folds. Logistic fitting/calibration also still needs adequate class coverage, especially for rare totals pushes.
+
+No NN input layout or artifact format changed. The existing inference runner still ranks artifacts by the numeric score in their names: older artifacts may encode test accuracy, so scores from mixed generations are not directly comparable. Training medians are not exported for inference; missing inputs at prediction time are still handled by the existing prediction path.

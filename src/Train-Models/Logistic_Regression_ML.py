@@ -1,5 +1,6 @@
 import argparse
 import sqlite3
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -7,11 +8,16 @@ import pandas as pd
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, classification_report, log_loss
-from sklearn.model_selection import TimeSeriesSplit
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 BASE_DIR = Path(__file__).resolve().parents[2]
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(1, str(BASE_DIR))
+
+from src.Utils.Temporal_Evaluation import sort_by_game_date
+from src.Utils.Training_Preprocessing import TrainingMedianImputer, logistic_slices
+
 DATASET_DB = BASE_DIR / "Data" / "dataset.sqlite"
 
 DEFAULT_DATASET = "dataset_2012-26_new"
@@ -39,49 +45,17 @@ def load_dataset(dataset_name):
 
 
 def prepare_data(df):
-    data = df.copy()
-    if DATE_COLUMN in data.columns:
-        data[DATE_COLUMN] = pd.to_datetime(data[DATE_COLUMN], errors="coerce")
-        data = data.sort_values(DATE_COLUMN)
+    data, days = sort_by_game_date(df, DATE_COLUMN)
     y = data[TARGET_COLUMN].astype(int).to_numpy()
     X = data.drop(columns=DROP_COLUMNS, errors="ignore")
-    X = X.replace([np.inf, -np.inf], np.nan)
-    X = X.fillna(X.median(numeric_only=True)).fillna(0)
-    return X, y
-
-
-def split_time_series(X, y, val_size=0.1, test_size=0.1):
-    n = len(X)
-    if n == 0:
-        raise ValueError("Empty dataset.")
-    val_start = int(n * (1 - val_size - test_size))
-    test_start = int(n * (1 - test_size))
-    X_train, y_train = X.iloc[:val_start], y[:val_start]
-    X_test, y_test = X.iloc[test_start:], y[test_start:]
-    return X_train, X_test, y_train, y_test
-
-
-def split_train_test(X, y, test_size=0.1):
-    n = len(X)
-    if n == 0:
-        raise ValueError("Empty dataset.")
-    test_start = int(n * (1 - test_size))
-    return X.iloc[:test_start], y[:test_start], X.iloc[test_start:], y[test_start:]
-
-
-def split_train_calib(X, y, calib_size=0.1):
-    n = len(X)
-    if n == 0:
-        raise ValueError("Empty dataset.")
-    calib_start = int(n * (1 - calib_size))
-    return X.iloc[:calib_start], y[:calib_start], X.iloc[calib_start:], y[calib_start:]
+    return X, y, days
 
 
 def main():
     parser = argparse.ArgumentParser(description="Train logistic regression moneyline model.")
     parser.add_argument("--dataset", default=DEFAULT_DATASET, help="Dataset table name.")
     parser.add_argument("--trials", type=int, default=50, help="Number of hyperparameter trials.")
-    parser.add_argument("--splits", type=int, default=5, help="Walk-forward CV splits.")
+    parser.add_argument("--splits", type=int, default=5, help="Walk-forward CV splits on distinct game dates.")
     parser.add_argument(
         "--calibration",
         default="sigmoid",
@@ -96,8 +70,11 @@ def main():
         print(f"No rows found for dataset {args.dataset}.")
         return
 
-    X, y = prepare_data(df)
-    X_train_val, y_train_val, X_test, y_test = split_train_test(X, y)
+    try:
+        X, y, days = prepare_data(df)
+        fit, calib, test, folds = logistic_slices(days, args.splits, args.calibration != "none")
+    except ValueError as exc:
+        parser.error(str(exc))
 
     rng = np.random.default_rng(args.seed)
     best = {
@@ -111,6 +88,7 @@ def main():
         solver = "liblinear" if penalty == "l1" else "lbfgs"
 
         base_model = make_pipeline(
+            TrainingMedianImputer(),
             StandardScaler(),
             LogisticRegression(
                 max_iter=3000,
@@ -121,12 +99,11 @@ def main():
             ),
         )
 
-        tscv = TimeSeriesSplit(n_splits=args.splits)
         losses = []
-        for train_idx, val_idx in tscv.split(X_train_val):
-            base_model.fit(X_train_val.iloc[train_idx], y_train_val[train_idx])
-            val_proba = base_model.predict_proba(X_train_val.iloc[val_idx])
-            loss = log_loss(y_train_val[val_idx], val_proba, labels=[0, 1])
+        for train_idx, val_idx in folds:
+            base_model.fit(X.iloc[train_idx], y[train_idx])
+            val_proba = base_model.predict_proba(X.iloc[val_idx])
+            loss = log_loss(y[val_idx], val_proba, labels=[0, 1])
             losses.append(loss)
         val_loss = float(np.mean(losses)) if losses else float("inf")
         print(f"Trial {trial}/{args.trials}: val log loss {val_loss:.4f}")
@@ -139,8 +116,8 @@ def main():
         print("No valid model trained.")
         return
 
-    X_train, y_train, X_calib, y_calib = split_train_calib(X_train_val, y_train_val)
     model = make_pipeline(
+        TrainingMedianImputer(),
         StandardScaler(),
         LogisticRegression(
             max_iter=3000,
@@ -150,18 +127,19 @@ def main():
             solver=best["params"]["solver"],
         ),
     )
-    model.fit(X_train, y_train)
+    model.fit(X.iloc[fit], y[fit])
 
     if args.calibration == "none":
         calibrated = model
     else:
         calibrated = CalibratedClassifierCV(model, method=args.calibration, cv="prefit")
-        calibrated.fit(X_calib, y_calib)
+        calibrated.fit(X.iloc[calib], y[calib])
 
+    X_test, y_test = X.iloc[test], y[test]
     y_pred = calibrated.predict(X_test)
     y_proba = calibrated.predict_proba(X_test)
     accuracy = accuracy_score(y_test, y_pred)
-    loss = log_loss(y_test, y_proba)
+    loss = log_loss(y_test, y_proba, labels=[0, 1])
 
     print(f"Best val log loss: {best['val_loss']:.4f}")
     print(f"Test accuracy: {accuracy:.4f}")

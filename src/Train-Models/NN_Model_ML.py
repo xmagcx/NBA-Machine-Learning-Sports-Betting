@@ -1,6 +1,6 @@
 import argparse
 import sqlite3
-import time
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -8,6 +8,12 @@ import pandas as pd
 import tensorflow as tf
 
 BASE_DIR = Path(__file__).resolve().parents[2]
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(1, str(BASE_DIR))
+
+from src.Utils.Temporal_Evaluation import sort_by_game_date
+from src.Utils.Training_Preprocessing import TrainingMedianImputer, nn_slices
+
 DATASET_DB = BASE_DIR / "Data" / "dataset.sqlite"
 MODEL_DIR = BASE_DIR / "Models"
 
@@ -35,33 +41,14 @@ def load_dataset(dataset_name):
 
 
 def prepare_data(df):
-    data = df.copy()
-    if DATE_COLUMN in data.columns:
-        data[DATE_COLUMN] = pd.to_datetime(data[DATE_COLUMN], errors="coerce")
-        data = data.sort_values(DATE_COLUMN)
+    data, days = sort_by_game_date(df, DATE_COLUMN)
     y = data[TARGET_COLUMN].astype(int).to_numpy()
     X = data.drop(columns=DROP_COLUMNS, errors="ignore")
-    X = X.replace([np.inf, -np.inf], np.nan)
-    X = X.fillna(X.median(numeric_only=True)).fillna(0)
-    X = X.to_numpy(dtype=float)
-    X = tf.keras.utils.normalize(X, axis=1)
-    return X, y
+    return X, y, days
 
 
-def split_time_series(X, y, val_size=0.1, test_size=0.1):
-    if not (0 < val_size < 1) or not (0 < test_size < 1):
-        raise ValueError("val_size and test_size must be in (0, 1).")
-    if val_size + test_size >= 1:
-        raise ValueError("val_size + test_size must be < 1.")
-    n = len(X)
-    if n == 0:
-        raise ValueError("Empty dataset.")
-    val_start = int(n * (1 - val_size - test_size))
-    test_start = int(n * (1 - test_size))
-    X_train, y_train = X[:val_start], y[:val_start]
-    X_val, y_val = X[val_start:test_start], y[val_start:test_start]
-    X_test, y_test = X[test_start:], y[test_start:]
-    return X_train, X_val, X_test, y_train, y_val, y_test
+def normalize(imputer, X):
+    return tf.keras.utils.normalize(imputer.transform(X).to_numpy(), axis=1)
 
 
 def sample_params(rng):
@@ -103,24 +90,29 @@ def main():
     parser.add_argument("--dataset", default=DEFAULT_DATASET, help="Dataset table name.")
     parser.add_argument("--trials", type=int, default=50, help="Number of parameter trials.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
-    parser.add_argument("--val-size", type=float, default=0.1, help="Validation size.")
-    parser.add_argument("--test-size", type=float, default=0.1, help="Test size.")
+    parser.add_argument("--val-size", type=float, default=0.1, help="Fraction of distinct game dates for validation.")
+    parser.add_argument("--test-size", type=float, default=0.1, help="Fraction of distinct game dates for testing.")
     args = parser.parse_args()
-
-    np.random.seed(args.seed)
-    tf.random.set_seed(args.seed)
-    tf.config.optimizer.set_experimental_options({"remapping": False})
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
 
     df = load_dataset(args.dataset)
     if df.empty:
         print(f"No rows found for dataset {args.dataset}.")
         return
 
-    X, y = prepare_data(df)
-    X_train, X_val, X_test, y_train, y_val, y_test = split_time_series(
-        X, y, val_size=args.val_size, test_size=args.test_size
-    )
+    try:
+        X, y, days = prepare_data(df)
+        fit, val, test = nn_slices(days, args.val_size, args.test_size)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    imputer = TrainingMedianImputer().fit(X.iloc[fit])
+    X_train, y_train = normalize(imputer, X.iloc[fit]), y[fit]
+    X_val, y_val = normalize(imputer, X.iloc[val]), y[val]
+
+    np.random.seed(args.seed)
+    tf.random.set_seed(args.seed)
+    tf.config.optimizer.set_experimental_options({"remapping": False})
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(args.seed)
     best = {"val_loss": float("inf"), "params": None}
     temp_path = MODEL_DIR / "best_ml_temp.keras"
@@ -147,7 +139,8 @@ def main():
             callbacks=callbacks,
             verbose=0,
         )
-        val_loss = float(np.min(history.history["val_loss"]))
+        best_epoch = int(np.argmin(history.history["val_loss"]))
+        val_loss = float(history.history["val_loss"][best_epoch])
         if not np.isfinite(val_loss):
             print(f"Trial {trial}/{args.trials}: val loss invalid, skipping")
             continue
@@ -156,6 +149,9 @@ def main():
         if val_loss < best["val_loss"]:
             best["val_loss"] = val_loss
             best["params"] = params
+            best["val_accuracy"] = history.history["val_accuracy"][best_epoch]
+            # Some Keras versions restore only if early stopping actually triggers.
+            model.set_weights(callbacks[0].best_weights)
             model.save(temp_path)
 
     if best["params"] is None or not temp_path.exists():
@@ -168,14 +164,9 @@ def main():
         loss="sparse_categorical_crossentropy",
         metrics=["accuracy"],
     )
-    loss, accuracy = best_model.evaluate(X_test, y_test, verbose=0)
-    print(f"Best val loss: {best['val_loss']:.4f}")
-    print(f"Test accuracy: {accuracy:.4f}")
-    print(f"Test loss: {loss:.4f}")
-
     params = best["params"]
     model_name = (
-        f"Trained-Model-ML-{accuracy * 100:.1f}"
+        f"Trained-Model-ML-{best['val_accuracy'] * 100:.1f}"
         f"_d{len(params['units'])}"
         f"_u{params['units'][0]}"
         f"_dr{format_param(params['dropout'])}"
@@ -187,6 +178,12 @@ def main():
     model_path = MODEL_DIR / model_name
     best_model.save(model_path)
     temp_path.unlink(missing_ok=True)
+
+    X_test, y_test = normalize(imputer, X.iloc[test]), y[test]
+    loss, accuracy = best_model.evaluate(X_test, y_test, verbose=0)
+    print(f"Best val loss: {best['val_loss']:.4f}")
+    print(f"Test accuracy: {accuracy:.4f}")
+    print(f"Test loss: {loss:.4f}")
     print(f"Saved model: {model_path}")
 
 
