@@ -1,5 +1,6 @@
 from datetime import date
 import json
+import os
 from flask import Flask, render_template,jsonify
 from functools import lru_cache
 import subprocess, requests, re, time
@@ -71,13 +72,23 @@ def index():
 
 
 
-def get_player_data(team_abv):
-    """Fetch player data for a given team abbreviation"""
-    url = "https://tank01-fantasy-stats.p.rapidapi.com/getNBATeamRoster"
-    headers = {
-        "x-rapidapi-key": "a0f0cd0b5cmshfef96ed37a9cda6p1f67bajsnfcdd16f37df8",
+def _rapidapi_headers():
+    api_key = os.environ.get("RAPIDAPI_KEY", "").strip()
+    if not api_key:
+        return None
+    return {
+        "x-rapidapi-key": api_key,
         "x-rapidapi-host": "tank01-fantasy-stats.p.rapidapi.com"
     }
+
+
+def _rapidapi_unavailable():
+    return jsonify({'success': False, 'error': 'RapidAPI is not configured.'}), 503
+
+
+def get_player_data(team_abv, headers):
+    """Fetch player data for a given team abbreviation"""
+    url = "https://tank01-fantasy-stats.p.rapidapi.com/getNBATeamRoster"
     querystring = {"teamAbv": team_abv}
     
     try:
@@ -143,18 +154,21 @@ def team_data(team_name):
             'error': f'Team abbreviation not found for {team_name}'
         })
     
+    headers = _rapidapi_headers()
+    if headers is None:
+        return _rapidapi_unavailable()
+
     # Fetch and return the player data
-    result = get_player_data(team_abv)
+    result = get_player_data(team_abv, headers)
     return jsonify(result)
 
 
     
 @app.route("/player-stats/<player_id>")
 def player_stats(player_id):
-    headers = {
-        "x-rapidapi-key": "a0f0cd0b5cmshfef96ed37a9cda6p1f67bajsnfcdd16f37df8",
-        "x-rapidapi-host": "tank01-fantasy-stats.p.rapidapi.com"
-    }
+    headers = _rapidapi_headers()
+    if headers is None:
+        return _rapidapi_unavailable()
     
     # First get player info
     info_url = "https://tank01-fantasy-stats.p.rapidapi.com/getNBAPlayerInfo"
