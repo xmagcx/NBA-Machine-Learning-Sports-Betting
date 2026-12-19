@@ -7,14 +7,7 @@ import numpy as np
 import pandas as pd
 import toml
 
-from src.Utils.Dictionaries import (
-    team_index_07,
-    team_index_08,
-    team_index_12,
-    team_index_13,
-    team_index_14,
-    team_index_current,
-)
+from src.Utils.Team_Identity import TeamSnapshot
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 CONFIG_PATH = BASE_DIR / "config.toml"
@@ -22,28 +15,6 @@ ODDS_DB_PATH = BASE_DIR / "Data" / "OddsData.sqlite"
 TEAMS_DB_PATH = BASE_DIR / "Data" / "TeamData.sqlite"
 OUTPUT_DB_PATH = BASE_DIR / "Data" / "dataset.sqlite"
 OUTPUT_TABLE = "dataset_2012-26"
-
-TEAM_INDEX_BY_SEASON = {
-    "2007-08": team_index_07,
-    "2008-09": team_index_08,
-    "2009-10": team_index_08,
-    "2010-11": team_index_08,
-    "2011-12": team_index_08,
-    "2012-13": team_index_12,
-    "2013-14": team_index_13,
-    "2014-15": team_index_14,
-    "2015-16": team_index_14,
-    "2016-17": team_index_14,
-    "2017-18": team_index_14,
-    "2018-19": team_index_14,
-    "2019-20": team_index_14,
-    "2020-21": team_index_14,
-    "2021-22": team_index_14,
-    "2022-23": team_index_current,
-    "2023-24": team_index_current,
-    "2024-25": team_index_current,
-    "2025-26": team_index_current,
-}
 
 
 def table_exists(con, table_name):
@@ -65,36 +36,19 @@ def normalize_date(value):
     return str(value)
 
 
-def get_team_index_map(season_key):
-    if season_key in TEAM_INDEX_BY_SEASON:
-        return TEAM_INDEX_BY_SEASON[season_key]
-    try:
-        start_year = int(season_key.split("-")[0])
-    except (ValueError, IndexError):
-        return team_index_current
-    return team_index_current if start_year >= 2022 else team_index_14
-
-
 def fetch_team_table(teams_con, date_str):
     if not table_exists(teams_con, date_str):
         return None
     return pd.read_sql_query(f'SELECT * FROM "{date_str}"', teams_con)
 
 
-def build_game_features(team_df, home_team, away_team, index_map):
-    home_index = index_map.get(home_team)
-    away_index = index_map.get(away_team)
-    if home_index is None or away_index is None:
-        return None
-    if len(team_df.index) != 30:
+def build_game_features(team_df, home_team, away_team, season_key):
+    matchup = TeamSnapshot(team_df).matchup(home_team, away_team, season_key)
+    if matchup is None:
         return None
 
-    home_team_series = team_df.iloc[home_index]
-    away_team_series = team_df.iloc[away_index]
-    return pd.concat([
-        home_team_series,
-        away_team_series.rename(index={col: f"{col}.1" for col in team_df.columns.values}),
-    ])
+    home_team_series, away_team_series = matchup
+    return pd.concat([home_team_series, away_team_series.add_suffix(".1")])
 
 
 def select_odds_table(odds_con, season_key):
@@ -137,7 +91,6 @@ def main():
                 print(f"No odds data for {season_key}.")
                 continue
 
-            index_map = get_team_index_map(season_key)
             first_game = len(games)
             invalid_date = missing_snapshot = unusable_snapshot = 0
 
@@ -154,7 +107,7 @@ def main():
                     missing_snapshot += 1
                     continue
 
-                game = build_game_features(team_df, row.Home, row.Away, index_map)
+                game = build_game_features(team_df, row.Home, row.Away, season_key)
                 if game is None:
                     unusable_snapshot += 1
                     continue

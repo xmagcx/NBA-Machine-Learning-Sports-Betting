@@ -7,7 +7,7 @@ from colorama import Fore, Style
 
 from src.DataProviders.SbrOddsProvider import SbrOddsProvider
 from src.Predict import NN_Runner, XGBoost_Runner
-from src.Utils.Dictionaries import team_index_current
+from src.Utils.Team_Identity import TeamSnapshot
 from src.Utils.tools import (
     create_todays_games_from_odds,
     get_json_data,
@@ -22,6 +22,13 @@ SCHEDULE_PATH = "Data/nba-2026-UTC.csv"
 
 
 def create_todays_games_data(games, df, odds, schedule_df, today):
+    # Keep the existing five-value interface for analysis scripts.
+    return _build_prediction_batch(games, df, odds, schedule_df, today)[1:]
+
+
+def _build_prediction_batch(games, df, odds, schedule_df, today):
+    snapshot = TeamSnapshot(df)
+    accepted_games = []
     match_data = []
     todays_games_uo = []
     home_team_odds = []
@@ -29,8 +36,10 @@ def create_todays_games_data(games, df, odds, schedule_df, today):
 
     for game in games:
         home_team, away_team = game
-        if home_team not in team_index_current or away_team not in team_index_current:
+        matchup = snapshot.matchup(home_team, away_team)
+        if matchup is None:
             continue
+        home_team_series, away_team_series = matchup
         if odds:
             game_key = f"{home_team}:{away_team}"
             game_odds = odds[game_key]
@@ -65,21 +74,20 @@ def create_todays_games_data(games, df, odds, schedule_df, today):
             away_days_off = timedelta(days=1) + today - last_away_date
         else:
             away_days_off = timedelta(days=7)
-        home_team_series = df.iloc[team_index_current.get(home_team)]
-        away_team_series = df.iloc[team_index_current.get(away_team)]
         stats = pd.concat([home_team_series, away_team_series])
         stats['Days-Rest-Home'] = home_days_off.days
         stats['Days-Rest-Away'] = away_days_off.days
         match_data.append(stats)
+        accepted_games.append(game)
 
-    games_data_frame = pd.concat(match_data, ignore_index=True, axis=1)
-    games_data_frame = games_data_frame.T
-
-    frame_ml = games_data_frame.drop(columns=['TEAM_ID', 'TEAM_NAME'])
-    data = frame_ml.values
-    data = data.astype(float)
-
-    return data, todays_games_uo, frame_ml, home_team_odds, away_team_odds
+    if match_data:
+        games_data_frame = pd.concat(match_data, ignore_index=True, axis=1).T
+        frame_ml = games_data_frame.drop(columns=['TEAM_ID', 'TEAM_NAME'])
+    else:
+        feature_columns = df.columns.drop(['TEAM_ID', 'TEAM_NAME'], errors='ignore').tolist()
+        frame_ml = pd.DataFrame(columns=feature_columns * 2 + ['Days-Rest-Home', 'Days-Rest-Away'])
+    data = frame_ml.values.astype(float)
+    return accepted_games, data, todays_games_uo, frame_ml, home_team_odds, away_team_odds
 
 
 def load_schedule():
@@ -141,9 +149,12 @@ def main(args):
     df = to_data_frame(stats_json)
     schedule_df = load_schedule()
     today = datetime.today()
-    data, todays_games_uo, frame_ml, home_team_odds, away_team_odds = create_todays_games_data(
+    accepted_games, data, todays_games_uo, frame_ml, home_team_odds, away_team_odds = _build_prediction_batch(
         games, df, odds, schedule_df, today
     )
+    if not accepted_games:
+        print("No games with usable team stats.")
+        return
 
     if args.A:
         args.xgb = True
@@ -155,7 +166,7 @@ def main(args):
         normalized_data,
         todays_games_uo,
         frame_ml,
-        games,
+        accepted_games,
         home_team_odds,
         away_team_odds,
         args,
