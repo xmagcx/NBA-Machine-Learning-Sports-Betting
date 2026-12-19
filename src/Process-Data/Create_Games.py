@@ -1,15 +1,22 @@
+import argparse
 import sqlite3
+import sys
 from contextlib import closing
 from datetime import date, datetime, timedelta
+from os.path import lexists
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import toml
 
+BASE_DIR = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and not __package__:
+    # Direct script execution puts src/Process-Data, not the checkout, on sys.path.
+    sys.path.insert(0, str(BASE_DIR))
+
 from src.Utils.Team_Identity import TeamSnapshot
 
-BASE_DIR = Path(__file__).resolve().parents[2]
 CONFIG_PATH = BASE_DIR / "config.toml"
 ODDS_DB_PATH = BASE_DIR / "Data" / "OddsData.sqlite"
 TEAMS_DB_PATH = BASE_DIR / "Data" / "TeamData.sqlite"
@@ -64,7 +71,12 @@ def select_odds_table(odds_con, season_key):
     return None
 
 
-def main():
+def main(output_db=None):
+    if output_db is not None:
+        output_db = Path(output_db)
+        if lexists(output_db) or output_db.resolve() == OUTPUT_DB_PATH.resolve():
+            raise FileExistsError(output_db)
+
     config = toml.load(CONFIG_PATH)
 
     scores = []
@@ -158,9 +170,35 @@ def main():
             continue
         frame[field] = frame[field].astype(float)
 
-    with closing(sqlite3.connect(OUTPUT_DB_PATH)) as con, con:
-        frame.to_sql(OUTPUT_TABLE, con, if_exists="replace", index=False)
+    if output_db is None:
+        output_con = sqlite3.connect(OUTPUT_DB_PATH)
+        if_exists = "replace"
+    else:
+        # Reserve the path exclusively in case it appeared during the build.
+        with output_db.open("xb"):
+            pass
+        output_con = sqlite3.connect(f"{output_db.absolute().as_uri()}?mode=rw", uri=True)
+        if_exists = "fail"
+
+    with closing(output_con) as con, con:
+        frame.to_sql(OUTPUT_TABLE, con, if_exists=if_exists, index=False)
+
+
+def cli():
+    parser = argparse.ArgumentParser(description="Build the retrospective pregame dataset.")
+    parser.add_argument(
+        "--output-db", metavar="PATH", type=Path,
+        help="Write to a new SQLite file; existing paths are refused (default: replace the dataset table in Data/dataset.sqlite).",
+    )
+    args = parser.parse_args()
+    if args.output_db is None:
+        main()
+    else:
+        try:
+            main(args.output_db)
+        except FileExistsError:
+            parser.error(f"output database already exists: {args.output_db}")
 
 
 if __name__ == "__main__":
-    main()
+    cli()

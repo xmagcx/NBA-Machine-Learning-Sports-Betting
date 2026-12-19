@@ -1,6 +1,6 @@
 # Read-only pregame moneyline benchmark
 
-This is an opt-in research command, not a prediction runner. First run `src/Process-Data/Create_Games.py` under the [prior-day dataset contract](pregame-dataset.md), with its output path redirected to a fresh SQLite file outside the checkout. Keep the builder’s per-season join/exclusion output. Do not pass the checked-in SQLite file or an older table: `Date` and `Date.1` both store the game date, so the benchmark cannot prove a rebuild or distinguish prior-day stats from legacy same-day stats. The confirmation flag attests that you regenerated the table.
+This is an opt-in research command, not a prediction runner. First [build a fresh prior-day SQLite dataset](pregame-dataset.md#build-a-fresh-sqlite-dataset) with `--output-db` outside the checkout. Keep the builder’s per-season join/exclusion output. Do not pass the checked-in SQLite file or an older table: `Date` and `Date.1` both store the game date, so the benchmark cannot prove a rebuild or distinguish prior-day stats from legacy same-day stats. The confirmation flag attests that you regenerated the table.
 
 Then run from the repository root (replace `FRESH_DATASET.sqlite` with the output path):
 
